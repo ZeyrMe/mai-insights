@@ -9,6 +9,13 @@
 ![Standalone](https://img.shields.io/badge/独立运行-支持-blue)
 ![License](https://img.shields.io/badge/License-MIT-lightgrey)
 
+| 项目 | 说明 |
+|---|---|
+| 当前版本 | `0.2.0` |
+| 兼容范围 | MaiBot `1.4.8+` / SDK `2.23.0` |
+| 额外依赖 | `feedparser`、`httpx` |
+| 问题反馈 | [GitHub Issues](https://github.com/ZeyrMe/mai-insights/issues) |
+
 ## 功能介绍
 
 - **标签化订阅分发**：RSS 订阅源与观察群分别标注主题标签，接收目标按标签自由订阅（支持 `*` 全选）与排除来源。
@@ -23,9 +30,19 @@
 
 ## 如何使用
 
-1. 将 `mai-insights/` 放入宿主 `plugins/` 目录并重启，打开 **麦麦见闻** 配置页。
-2. 在 **RSS 订阅源** 或 **观察群来源** 中添加信息来源并打上主题标签（如 `tech`、`acg`）。
+1. **安装插件**（通过插件市场安装时会自动安装依赖；手动克隆需确认宿主的 Python 环境已安装 `feedparser` 和 `httpx`）：
+   ```bash
+   cd /path/to/MaiBot/plugins
+   git clone https://github.com/ZeyrMe/mai-insights.git
+   ```
+2. 重启后打开 **麦麦见闻** 配置页，在 **RSS 订阅源** 或 **观察群来源** 中添加信息来源并打上主题标签（如 `tech`、`acg`）。
 3. 在 **订阅目标** 中填写接收群号（私聊写 `private:QQ号`）、订阅标签与模式（`insight` / `digest` / `both`）；之后可在顶部点击 **立即采集全部来源** 与 **立即整理汇总** 查看效果。
+
+## 使用前注意
+
+- **开源默认零外发**：未填写 `targets` 时不会向任何群或私聊发消息；私聊必须显式写为 `private:QQ号`。
+- **观察群与命令权限**：纳入 `observe_groups` 的群不会主动发言，也不响应原地发送 `/总结`（可在私聊或普通群用 `/总结 群内 <群号>` 远程查看）。`admins` 留空时默认继承 `mai-circle` 的管理员名单；若两处都未填写，聊天中的 `/总结` 命令无法执行。
+- **搭配建议**：同时安装 `better-search` 时可自动补全短摘要的原文正文；同时安装 `mai-day` 时主动分享会等待作息空闲窗口才发出。
 
 <details>
 <summary>config.toml 配置示例</summary>
@@ -87,3 +104,12 @@ python3.13 -m venv .venv
 ```
 
 </details>
+
+## 同系列插件
+
+- [麦设（mai-profile）](https://github.com/ZeyrMe/mai-profile) — 一个更加灵活的麦麦人设扩展
+- [群关系（mai-circle）](https://github.com/ZeyrMe/mai-circle) — 可以自定义的人物标识和好感度系统
+- [今天是什么日子（mai-calendar）](https://github.com/ZeyrMe/mai-calendar) — 为麦麦提供日历、节假日与待办事项支持
+- [更好的搜索（better-search）](https://github.com/ZeyrMe/better-search) — 更自然的搜索，以及更丰富的搜索配置与网页抓取
+- [麦麦见闻（mai-insights）](https://github.com/ZeyrMe/mai-insights) — 订阅资讯与群聊话题，支持主动分享与聊天总结
+- [麦的一天（mai-day）](https://github.com/ZeyrMe/mai-day) — 为麦麦提供日常作息、日程安排与夜间安静控制

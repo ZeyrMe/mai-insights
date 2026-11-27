@@ -2,15 +2,18 @@
   "manifest_version": 2,
   "id": "zeyr.mai-insights",
   "version": "0.2.0",
-  "name": "麦麦见闻",
+  "name": "麦麦见闻 · 资讯订阅与群聊总结",
   "description": "订阅资讯与群聊话题，支持主动分享与聊天总结",
   "author": {
     "name": "zeyr",
-    "url": "https://github.com/zeyr"
+    "url": "https://github.com/ZeyrMe"
   },
   "license": "MIT",
   "urls": {
-    "repository": "https://github.com/zeyr/mai-insights"
+    "repository": "https://github.com/ZeyrMe/mai-insights",
+    "homepage": "https://github.com/ZeyrMe/mai-insights",
+    "documentation": "https://github.com/ZeyrMe/mai-insights/blob/main/README.md",
+    "issues": "https://github.com/ZeyrMe/mai-insights/issues"
   },
   "host_application": {
     "min_version": "1.4.8",
@@ -43,8 +46,11 @@
     "message.get_by_time_in_chat"
   ],
   "i18n": {
-    "default_locale": "zh-CN"
+    "default_locale": "zh-CN",
+    "supported_locales": [
+      "zh-CN"
+    ]
   },
   "changelog": "CHANGELOG.md",
-  "plugin_type": "chat"
+  "plugin_type": "data"
 }
