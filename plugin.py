@@ -52,6 +52,21 @@ class Digest(BaseModel):
     insights: list[Selection]
 
 
+_HEALTH_LABELS = {
+    "ok": "正常",
+    "invalid_feed": "格式无效或被验证页拦截",
+    "timeout": "拉取超时",
+    "redirect_denied": "跳转受限",
+    "too_large": "内容超出上限",
+    "invalid_address": "订阅地址无效",
+    "TimeoutError": "拉取超时",
+    "HTTPStatusError": "站点返回异常状态",
+    "ConnectError": "网络连接失败",
+    "ValueError": "解析失败",
+    "NetworkFailure": "网络请求失败",
+}
+
+
 class Plugin(EcosystemMixin, MaiBotPlugin):
     config_model = Config
     config_widgets = EcosystemMixin.config_widgets + [
@@ -83,12 +98,21 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
     def console_text(self):
         rows = self.today_items() if self.store else []
         if self.health:
-            health_parts = [
-                f"{src}（{'正常' if info.get('ok') else '异常：' + str(info.get('error') or '拉取失败')}）"
-                if isinstance(info, dict)
-                else f"{src}（{info}）"
-                for src, info in self.health.items()
-            ]
+            health_parts = []
+            for src, info in self.health.items():
+                if isinstance(info, dict):
+                    label = (
+                        "正常"
+                        if info.get("ok")
+                        else "异常："
+                        + _HEALTH_LABELS.get(
+                            str(info.get("error") or ""), str(info.get("error") or "拉取失败")
+                        )
+                    )
+                    health_parts.append(f"{src}（{label}）")
+                else:
+                    raw = str(info)
+                    health_parts.append(f"{src}（{_HEALTH_LABELS.get(raw, f'拉取异常（{raw}）')}）")
             health_line = "、".join(health_parts)
         else:
             health_line = "暂未开始拉取，或尚未填写任何订阅源"

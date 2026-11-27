@@ -6,6 +6,7 @@ import socket
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from typing import Literal
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from urllib.request import getproxies_environment, proxy_bypass_environment
 
@@ -15,31 +16,59 @@ from pydantic import model_validator
 
 
 class NetworkConfig(PluginConfigBase):
-    """控制代理、总时间预算和请求标识。"""
+    """控制代理模式、总时间预算与请求标识，默认自动继承当前环境设置。"""
 
-    proxy_mode: str = Field(
+    __ui_label__ = "网络与代理"
+    __ui_icon__ = "globe"
+    __ui_order__ = 85
+
+    proxy_mode: Literal["env", "direct", "proxy_url"] = Field(
         default="env",
-        pattern="^(env|direct|proxy_url)$",
-        description="继承环境代理、直连或指定代理。",
-        json_schema_extra={"label": "代理模式"},
+        description="选择跟随系统代理、直接连接，还是手动指定代理地址。",
+        json_schema_extra={
+            "label": "代理模式",
+            "order": 1,
+            "enum_labels": {
+                "env": "env（跟随系统或容器代理）",
+                "direct": "direct（直连不走代理）",
+                "proxy_url": "proxy_url（手动指定代理）",
+            },
+            "hint": "国内或容器环境如果已配置系统代理，保持默认 env 即可自动继承。",
+        },
     )
     proxy_url: str = Field(
         default="",
-        description="指定代理模式下使用的 HTTP(S) 地址。",
-        json_schema_extra={"label": "代理地址", "input_type": "password"},
+        description="手动指定代理时使用的 HTTP(S) 代理地址。",
+        json_schema_extra={
+            "label": "代理地址",
+            "order": 2,
+            "depends_on": "proxy_mode",
+            "depends_value": "proxy_url",
+            "placeholder": "填 HTTP(S) 代理地址，例如 http://127.0.0.1:7890",
+            "hint": "仅在选择 proxy_url 模式时生效；若包含账号密码，仅保存在本地配置里。",
+        },
     )
     total_timeout_seconds: float = Field(
         default=20,
         ge=1,
         le=120,
-        description="含重试和回退的总时间预算，单位秒。",
-        json_schema_extra={"label": "联网总限时"},
+        description="含自动重试与备用源切换在内的单次任务总限时（秒）。",
+        json_schema_extra={
+            "label": "联网总限时",
+            "order": 3,
+            "hint": "单位：秒（默认 20 秒）。到点会整体结束，避免连续切换备用源时无限等待。",
+        },
     )
     user_agent: str = Field(
         default="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         min_length=1,
-        description="随请求发送给上游服务的 User-Agent。",
-        json_schema_extra={"label": "请求标识"},
+        description="发起请求时携带的浏览器 User-Agent 标识。",
+        json_schema_extra={
+            "label": "请求标识",
+            "order": 4,
+            "placeholder": "默认使用常见浏览器标识，一般无需改动",
+            "hint": "部分站点会拦截脚本默认请求头，保留常见浏览器标识即可。",
+        },
     )
 
     @model_validator(mode="after")

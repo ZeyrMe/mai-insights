@@ -9,29 +9,45 @@ from .network import NetworkConfig
 
 class FeedHeader(PluginConfigBase):
     name: str = Field(
-        default="", description="订阅服务需要的请求头名称。", json_schema_extra={"label": "请求头名称"}
+        default="",
+        description="订阅服务需要的 HTTP 请求头字段名。",
+        json_schema_extra={
+            "label": "请求头名称",
+            "placeholder": "填请求头名称，例如 X-API-Key 或 Cookie",
+        },
     )
     value: str = Field(
         default="",
         description="请求头内容，仅发送给主源同源地址。",
-        json_schema_extra={"label": "请求头内容", "input_type": "password"},
+        json_schema_extra={
+            "label": "请求头内容",
+            "input_type": "password",
+            "placeholder": "填对应的密钥或令牌（跨站镜像不会携带，仅存本地）",
+        },
     )
 
 
 class Feed(PluginConfigBase):
     mirrors: list[str] = Field(
         default_factory=list,
-        description="同一逻辑订阅的备用地址，按顺序尝试。",
-        json_schema_extra={"label": "等价订阅镜像"},
+        description="同一订阅源的备用镜像链接，主地址失败或返回验证页时按顺序切换。",
+        json_schema_extra={
+            "label": "等价订阅镜像",
+            "placeholder": "选填同一个订阅的备用镜像 URL，例如 https://mirror.example.com/rss.xml",
+        },
     )
     access_key: str = Field(
         default="",
-        description="主源的 Bearer 令牌，跨站镜像不继承。",
-        json_schema_extra={"label": "访问密钥", "input_type": "password"},
+        description="主源需要的 Bearer 访问密钥（跨站镜像不继承）。",
+        json_schema_extra={
+            "label": "访问密钥",
+            "input_type": "password",
+            "placeholder": "私密订阅才需要填；公开 RSS 留空即可",
+        },
     )
     headers: list[FeedHeader] = Field(
         default_factory=list,
-        description="仅发给主源同源地址的自定义请求头。",
+        description="仅发给主源同源地址的附加请求头。",
         json_schema_extra={"label": "附加请求头"},
     )
     id: str = Field(
@@ -46,16 +62,16 @@ class Feed(PluginConfigBase):
         default="",
         description="完整 RSS 或 Atom 订阅链接。",
         json_schema_extra={
-            "label": "RSS 地址",
-            "placeholder": "填完整订阅链接如 https://example.com/rss.xml（用 RSSHub 路径时留空）",
+            "label": "订阅链接",
+            "placeholder": "填完整 RSS / Atom 链接，例如 https://example.com/rss.xml",
         },
     )
     rsshub_route: str = Field(
         default="",
-        description="RSSHub 路由路径。",
+        description="可选：高级设置多实例模板的相对路径（直接填完整订阅链接可留空）。",
         json_schema_extra={
-            "label": "RSSHub 路径",
-            "placeholder": "如 /bilibili/user/video/123；会自动搭配高级区的多镜像 Base 顺延拉取",
+            "label": "兼容相对路径",
+            "placeholder": "仅用下方镜像根地址模板时才填，例如 /bilibili/user/video/123；一般留空",
         },
     )
     tags: list[str] = Field(
@@ -186,38 +202,50 @@ class Config(PluginConfigBase):
         default=20,
         ge=1,
         le=1440,
-        description="自动轮询订阅源的间隔。",
-        json_schema_extra={"label": "采集间隔（分钟）", "hint": "默认每 20 分钟采集一次。"},
+        description="自动检查 RSS / Atom 订阅更新的间隔分钟数（支持 304 缓存跳过）。",
+        json_schema_extra={
+            "label": "采集间隔",
+            "hint": "单位：分钟（默认 20 分钟）。配合 ETag / 304 校验，未更新的源不会重复下载，减少被限流风险。",
+        },
     )
     collect_concurrency: int = Field(
         default=4,
         ge=1,
         le=16,
-        description="最多同时拉取多少个独立订阅。",
-        json_schema_extra={"label": "采集并发", "hint": "同一订阅的镜像保持串行。"},
+        description="最多同时拉取多少个互不相同的订阅源。",
+        json_schema_extra={
+            "label": "采集并发数",
+            "hint": "默认 4。同一订阅源自己的备用镜像仍按顺序尝试。",
+        },
     )
     freshness_hours: int = Field(
         default=24,
         ge=1,
         le=72,
-        description="收录和查询时按发布时间向前看的小时数。",
-        json_schema_extra={"label": "条目新鲜度（小时）", "hint": "跨午夜继续使用同一个滑动窗口。"},
+        description="向前回溯多少小时内发布的内容视为新鲜见闻。",
+        json_schema_extra={
+            "label": "内容新鲜度",
+            "hint": "单位：小时（默认 24 小时）。采用连续滑动窗口，跨过凌晨零点也不会把刚抓到的新闻清零。",
+        },
     )
     retention_hours: int = Field(
         default=72,
         ge=72,
         le=720,
-        description="历史资料与去重记录保留的小时数。",
-        json_schema_extra={"label": "条目保留（小时）", "hint": "默认保留三天。"},
+        description="历史资料、已分享去重与状态记录保留的小时数。",
+        json_schema_extra={
+            "label": "资料保留时长",
+            "hint": "单位：小时（默认 72 小时 = 3 天）。超期记录自动清理，控制本地体积。",
+        },
     )
     scope: ScopeConfig = Field(default_factory=ScopeConfig, description="独立控制哪些群或人启用见闻")
     show_advanced: bool = Field(
         default=False,
-        description="展开消化节奏、定时总结、正文补充与文案模板。",
+        description="展开采集间隔、滑动窗口、定时总结、网络代理与文案模板。",
         json_schema_extra={
             "label": "显示高级设置",
             "order": 9,
-            "hint": "需要填 RSSHub 镜像地址、设置整点定时总结、调整整批消化周期或指定后台小模型任务时勾选展开。",
+            "hint": "需要调整采集频率与保留天数、填备用实例模板、设置整点总结、网络代理或后台模型时勾选展开。",
         },
     )
     plugin: PluginInfo = Field(default_factory=PluginInfo)
@@ -232,11 +260,11 @@ class Config(PluginConfigBase):
     )
     feeds: list[Feed] = Field(
         default_factory=list,
-        description="需要订阅的外部 RSS / RSSHub 源，仅收录当天新发布的内容。",
+        description="需要订阅的 RSS / Atom 内容源，按滑动时间窗自动收录近期新内容。",
         json_schema_extra={
             "label": "RSS 订阅源",
             "order": 2,
-            "hint": "填「订阅代号 + 链接（或 RSSHub 路径）+ 主题标签」；采集和去重阶段不消耗模型额度。",
+            "hint": "填「订阅代号 + 完整链接 + 主题标签」；支持在同一订阅下添备用镜像，采集和去重阶段不消耗模型额度。",
         },
     )
     observe_groups: list[ObserveGroupSource] = Field(
@@ -259,11 +287,11 @@ class Config(PluginConfigBase):
     )
     rsshub_base_urls: list[str] = Field(
         default_factory=list,
-        description="多个 RSSHub 服务根地址，前面的请求失败时自动尝试下一个。",
+        description="兼容旧配置的镜像服务根地址列表；新订阅建议直接在上方单条订阅的「等价订阅镜像」填写完整备选链接。",
         json_schema_extra={
-            "label": "RSSHub 地址列表",
-            "placeholder": "填写 RSSHub 服务根地址（不含末尾斜杠），如 https://rsshub.example.com",
-            "hint": "配合“RSSHub 路径”使用，建议填 2 个互为备份的实例地址。",
+            "label": "镜像根地址列表",
+            "placeholder": "填写服务根地址（不含末尾斜杠），如 https://rsshub.example.com",
+            "hint": "仅在使用上方「兼容相对路径」时拼接并按顺序切换；一般直接在订阅源填完整链接和等价镜像即可。",
         },
     )
     digest_interval_minutes: float = Field(
