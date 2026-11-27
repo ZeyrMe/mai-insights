@@ -258,7 +258,9 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
     async def call_optional(self, name, **kwargs):
         try:
             async with asyncio.timeout(
-                self.config.network_timeout_seconds if name.startswith("zeyr.better-search.") else 0.4
+                self.config.network_timeout_seconds
+                if name.startswith(("zeyr.better-search.", "zeyr.deep-extract."))
+                else 0.4
             ):
                 if not await self.ctx.api.get(name, version="1"):
                     return None
@@ -277,7 +279,58 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             raise ValueError("插件 API 调用失败")
         return payload.get("data")
 
-    def add_item(self, *, title, summary, url, published_at, source, persist=True, body=""):
+    @API("ingest_shared_link", public=True, version="1")
+    async def ingest_shared_link(
+        self,
+        origin_kind,
+        source_group,
+        shared_by,
+        origin_platform,
+        author,
+        title,
+        summary,
+        url,
+        shared_at,
+        **kwargs,
+    ):
+        if not self.config.enabled or not self.config.ingest_shared_links or not self.store:
+            return result(error="群分享采集已关闭")
+        if origin_kind != "group_shared_link" or not isinstance(shared_by, dict):
+            return result(error="无效群分享")
+        sender = str(shared_by.get("user_id") or "")
+        try:
+            platform, kind, group = anchor(source_group)
+            stamp = self.parse_date(shared_at)
+            link = canonical_url(url)
+        except (ValueError, TypeError, AttributeError):
+            return result(error="无效群分享")
+        if kind != "group" or not sender or not stamp or not link:
+            return result(error="无效群分享")
+        if not await self.target_in_scope(platform, group_id=group, user_id=sender):
+            return result(error="来源群不在采集范围")
+        source = f"group:{platform}:{group}"
+        share = {
+            "origin_kind": origin_kind,
+            "source_group": f"{platform}:group:{group}",
+            "shared_by": {"user_id": sender[:100], "nickname": clean(shared_by.get("nickname"))[:120]},
+            "origin_platform": clean(origin_platform)[:80],
+            "author": clean(author)[:120],
+            "shared_at": stamp.isoformat(),
+        }
+        row = self.add_item(
+            title=title or link,
+            summary=clean(summary)[:1000],
+            url=link,
+            published_at=stamp,
+            source=source,
+            share=share,
+        )
+        if row is None:
+            return result(error="分享时间超出采集窗口")
+        await self.store.flush()
+        return result({"item_id": row["id"]})
+
+    def add_item(self, *, title, summary, url, published_at, source, persist=True, body="", share=None):
         now = self.logical_now()
         if (
             published_at.tzinfo is None
@@ -291,7 +344,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         normalized_title = re.sub(r"\W+", "", title).casefold()
         for row in self.store.data["items"]:
             if row["source"] == source and (
-                (url and row["url"] == url) or row.get("title_key") == normalized_title
+                (url and row["url"] == url) or (not share and row.get("title_key") == normalized_title)
             ):
                 return row
         key = hashlib.sha256(
@@ -312,6 +365,8 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         }
         if body:
             row["body"] = clean(body)[: self.config.enrich_body_chars]
+        if share:
+            row["shared_link"] = share
         self.store.data["items"].append(row)
         self.store.mark_dirty()
         return row
@@ -525,10 +580,15 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                 {
                     "item_id": row["id"],
                     "title": row["title"],
-                    "source": row["source"],
+                    "source": "观察群" if row.get("shared_link") else row["source"],
                     "url": row["url"],
                     "summary": row["summary"],
                     "body": row.get("body", ""),
+                    **(
+                        {"provenance": "观察群成员分享，原作者为 " + row["shared_link"]["author"]}
+                        if row.get("shared_link")
+                        else {}
+                    ),
                 },
                 ensure_ascii=False,
             )
@@ -592,15 +652,24 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             state = await self.call_optional("zeyr.mai-day.get_state")
             if state and state.get("sleeping") and not force:
                 return
-            rows = [item for item in self.today_items() if not item.get("digested")]
+            rows = [
+                item
+                for item in self.today_items()
+                if not item.get("digested")
+                and (not item.get("shared_link") or self.observation(*item["source"].split(":", 2)[1:]))
+            ]
             if not rows:
                 return
-            if self.config.enrich_with_search:
+            if self.config.enrich_with_search or self.config.enrich_with_deep_extract:
                 candidates = [row for row in rows if row["url"] and "body" not in row][
                     : self.config.max_enrich_per_digest
                 ]
                 for row in candidates:
-                    extra = await self.call_optional("zeyr.better-search.fetch", url=row["url"])
+                    extra = None
+                    if self.config.enrich_with_deep_extract and not row["source"].startswith("group:"):
+                        extra = await self.call_optional("zeyr.deep-extract.extract", url=row["url"])
+                    if not (extra and extra.get("text")) and self.config.enrich_with_search:
+                        extra = await self.call_optional("zeyr.better-search.fetch", url=row["url"])
                     if extra and extra.get("text"):
                         row["body"] = str(extra["text"])[: self.config.enrich_body_chars]
             by_source = {}
@@ -765,6 +834,16 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         source = item["source"]
         if chat[1] not in ("group", "private") or not chat[2]:
             return False
+        if item.get("shared_link"):
+            _, origin_platform, origin_group = source.split(":", 2)
+            if not self.observation(origin_platform, origin_group) or chat == (
+                origin_platform,
+                "group",
+                origin_group,
+            ):
+                return False
+        if chat[1] == "group" and item.get("url") and self.is_group_replay(item, chat[0], chat[2]):
+            return False
         rules = [rule for rule in self.config.targets if anchor(rule.chat) == chat]
         if rules:
             if any(source in rule.exclude_sources for rule in rules):
@@ -778,6 +857,14 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         return any(
             route.platform == platform and value in route.target_group_ids and self.matches(item, route)
             for route in self.config.routes
+        )
+
+    def is_group_replay(self, item, platform, group):
+        return any(
+            row.get("shared_link")
+            and row["source"] == f"group:{platform}:{group}"
+            and row["url"] == item["url"]
+            for row in self.today_items()
         )
 
     async def share_one(self):
@@ -843,6 +930,13 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         try:
             if not self.config.enabled or not self.config.share_enabled:
                 return False
+            if item.get("shared_link"):
+                try:
+                    destination = anchor(target)
+                except ValueError:
+                    return False
+                if not self.permits(item, destination):
+                    return False
             async with asyncio.timeout(0.4):
                 installed = await self.ctx.api.get("zeyr.mai-day.reserve_share", version="1")
             day = await self.call_optional("zeyr.mai-day.get_state", stream_id=stream) if installed else None
@@ -854,14 +948,19 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             elif not self.local_share_allowed(target):
                 return False
             async with asyncio.timeout(self.config.generation_timeout_seconds):
+                reference = item["insight"]
+                if item.get("shared_link"):
+                    reference = "这是观察群成员分享的外部内容。隐去来源群与分享者身份。\n" + reference
                 generated = await self.ctx.maisaka.reply.generate(
-                    stream, reference=item["insight"], format_instruction=self.config.share_instruction
+                    stream, reference=reference, format_instruction=self.config.share_instruction
                 )
             if not isinstance(generated, dict) or not generated.get("success") or not generated.get("text"):
                 return False
             if generation != self.generation or not self.config.enabled or not self.config.share_enabled:
                 return False
             text = generated["text"].strip()
+            if item.get("shared_link"):
+                text = "有群友分享了这条外部内容。\n" + text
             if lease:
                 authorization = await self.call(
                     "zeyr.mai-day.authorize_share", lease_id=lease["id"], text=text
@@ -943,7 +1042,23 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         )
         if topic:
             rows = [row for row in rows if topic.casefold() in (row["title"] + row["summary"]).casefold()]
-        return result({"calendar_date": self.calendar_date().isoformat(), "items": rows})
+        return result(
+            {"calendar_date": self.calendar_date().isoformat(), "items": self.public_insights(rows)}
+        )
+
+    @staticmethod
+    def public_insights(rows):
+        public = []
+        for row in rows:
+            if row.get("shared_link"):
+                safe = {key: value for key, value in row.items() if key != "shared_link"}
+                safe.update(
+                    source="观察群", origin_kind="group_shared_link", author=row["shared_link"]["author"]
+                )
+                public.append(safe)
+            else:
+                public.append(row)
+        return public
 
     @API("get_today_insights", public=True, version="1")
     async def api_today(self, limit=3, topic="", **kwargs):
@@ -964,7 +1079,9 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                 if self.config.enabled
                 else []
             )
-            return result({"calendar_date": self.calendar_date().isoformat(), "items": rows})
+            return result(
+                {"calendar_date": self.calendar_date().isoformat(), "items": self.public_insights(rows)}
+            )
         except (ValueError, TypeError):
             return result(error="limit 必须是整数")
 
@@ -987,7 +1104,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             stream = await self.resolve_stream(platform, group_id=group_id)
             if not stream:
                 raise ValueError("找不到来源群会话")
-            return await self.group_summary(stream)
+            return await self.group_summary(stream, source_group=source)
         digests = [
             row
             for row in self.store.data.get("digests", [])
@@ -995,7 +1112,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         ]
         if source == "all" and digests:
             return "\n".join(row["overview"] for row in digests)[-self.config.summary_max_chars :]
-        rows = self.today_items()
+        rows = [row for row in self.today_items() if not row.get("shared_link")]
         if source == "feeds":
             rows = [row for row in rows if not row["source"].startswith("group:")]
         elif source != "all":
@@ -1009,7 +1126,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         text = await self.generate(render(self.config.summary_instruction, material=material[:30000]))
         return text[: self.config.summary_max_chars]
 
-    async def group_summary(self, stream):
+    async def group_summary(self, stream, source_group=""):
         now = self.logical_now()
         start = datetime.combine(self.calendar_date(now), datetime.min.time(), self.zone)
         # Host 1.4.8 converts these values with float(), despite SDK's str annotations.
@@ -1036,6 +1153,22 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             _, user, _, _ = identity(row)
             material.append(
                 {"user": user, "text": text[:2000], "time": row.get("timestamp") or row.get("time")}
+            )
+        for item in self.today_items():
+            share = item.get("shared_link")
+            if not share or item["source"] != source_group:
+                continue
+            if self.observation(*source_group.split(":", 2)[1:]):
+                sender = "观察群成员"
+            else:
+                sender = share["shared_by"]["nickname"] or "群成员"
+            author = share["author"] or "未知"
+            material.append(
+                {
+                    "user": sender,
+                    "time": share["shared_at"],
+                    "text": f"{sender}分享了{share['origin_platform']}链接《{item['title']}》，原作者为{author}。{item['summary']}",
+                }
             )
         if not material:
             return "今天没有符合条件的资料。"

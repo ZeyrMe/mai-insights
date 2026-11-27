@@ -455,6 +455,22 @@ class Config(PluginConfigBase):
         description="单条正文补充字数上限",
         json_schema_extra={"label": "单条正文上限", "hidden": True},
     )
+    ingest_shared_links: bool = Field(
+        default=False,
+        description="接收麦麦深读转发的群聊分享链接与分享者署名，补充到观察群日报里。",
+        json_schema_extra={
+            "label": "接收群分享链接",
+            "hint": "需同时在「麦麦深读」开启联动；跨群播报时会自动隐去原群和分享者身份。",
+        },
+    )
+    enrich_with_deep_extract: bool = Field(
+        default=False,
+        description="已安装麦麦深读时，优先用它补齐 RSS 中社区平台条目的正文再总结。",
+        json_schema_extra={
+            "label": "深读补齐原文",
+            "hint": "提取失败或不支持该站点时自动回退给「更好的搜索」或 RSS 原摘要。",
+        },
+    )
     enrich_with_search: bool = Field(
         default=True,
         description="有更好的搜索插件时，顺手把精选条目的原文补齐再提炼。",
