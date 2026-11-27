@@ -1,6 +1,6 @@
 # 麦麦见闻（资讯订阅与群聊总结）
 
-订阅 RSS/RSSHub 资讯与 QQ 观察群话题，后台自动分批整理，支持空闲时主动分享到活跃群聊，以及定时或 /总结 命令输出客观聊天总结。观察群严格静音只采不发，支持群聊/私聊目标、白名单与 WebUI 管理。
+订阅 RSS / Atom 内容与 QQ 观察群话题，后台自动分批整理，支持空闲时主动分享到活跃群聊，以及定时或 /总结 命令输出客观聊天总结。观察群严格静音只采不发，支持群聊/私聊目标、白名单与 WebUI 管理。
 
 ![Version](https://img.shields.io/badge/version-0.2.0-brightgreen)
 ![MaiBot](https://img.shields.io/badge/MaiBot-1.4.8%2B-2f81f7)
@@ -76,7 +76,7 @@ user_id = "987654"
 
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
-| `feeds` | `[]` | RSS / Atom / RSSHub 订阅源配置 |
+| `feeds` | `[]` | RSS / Atom 订阅源配置；高级设置可填写 RSSHub 镜像地址 |
 | `observe_groups` | `[]` | 只采集话题、绝不发言的观察群列表（自动跳过已知其他 Bot 消息） |
 | `targets` | `[]` | 接收推送的目标群或显式私聊配置，支持按标签订阅与排除来源 |
 | `digest_interval_minutes` | `180` | 高级设置：有新内容时执行一次整批汇总的间隔分钟数 |

@@ -1,4 +1,8 @@
 # Generated from config_models.py; instance config.toml stays local.
+collect_interval_minutes = 20
+collect_concurrency = 4
+freshness_hours = 24
+retention_hours = 72
 show_advanced = false
 enabled = true
 feeds = []
@@ -37,6 +41,12 @@ summary_hours = []
 summary_targets = []
 admins = []
 model_task = ""
+
+[network]
+proxy_mode = "env"
+proxy_url = ""
+total_timeout_seconds = 20
+user_agent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 [scope]
 mode = "all"

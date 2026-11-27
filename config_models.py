@@ -4,9 +4,36 @@ from maibot_sdk import Field, PluginConfigBase
 from pydantic import field_validator
 
 from .ecosystem import ScopeConfig, anchor
+from .network import NetworkConfig
+
+
+class FeedHeader(PluginConfigBase):
+    name: str = Field(
+        default="", description="订阅服务需要的请求头名称。", json_schema_extra={"label": "请求头名称"}
+    )
+    value: str = Field(
+        default="",
+        description="请求头内容，仅发送给主源同源地址。",
+        json_schema_extra={"label": "请求头内容", "input_type": "password"},
+    )
 
 
 class Feed(PluginConfigBase):
+    mirrors: list[str] = Field(
+        default_factory=list,
+        description="同一逻辑订阅的备用地址，按顺序尝试。",
+        json_schema_extra={"label": "等价订阅镜像"},
+    )
+    access_key: str = Field(
+        default="",
+        description="主源的 Bearer 令牌，跨站镜像不继承。",
+        json_schema_extra={"label": "访问密钥", "input_type": "password"},
+    )
+    headers: list[FeedHeader] = Field(
+        default_factory=list,
+        description="仅发给主源同源地址的自定义请求头。",
+        json_schema_extra={"label": "附加请求头"},
+    )
     id: str = Field(
         default="",
         description="稳定来源代号。",
@@ -154,6 +181,35 @@ class PluginInfo(PluginConfigBase):
 
 
 class Config(PluginConfigBase):
+    network: NetworkConfig = Field(default_factory=NetworkConfig)
+    collect_interval_minutes: int = Field(
+        default=20,
+        ge=1,
+        le=1440,
+        description="自动轮询订阅源的间隔。",
+        json_schema_extra={"label": "采集间隔（分钟）", "hint": "默认每 20 分钟采集一次。"},
+    )
+    collect_concurrency: int = Field(
+        default=4,
+        ge=1,
+        le=16,
+        description="最多同时拉取多少个独立订阅。",
+        json_schema_extra={"label": "采集并发", "hint": "同一订阅的镜像保持串行。"},
+    )
+    freshness_hours: int = Field(
+        default=24,
+        ge=1,
+        le=72,
+        description="收录和查询时按发布时间向前看的小时数。",
+        json_schema_extra={"label": "条目新鲜度（小时）", "hint": "跨午夜继续使用同一个滑动窗口。"},
+    )
+    retention_hours: int = Field(
+        default=72,
+        ge=72,
+        le=720,
+        description="历史资料与去重记录保留的小时数。",
+        json_schema_extra={"label": "条目保留（小时）", "hint": "默认保留三天。"},
+    )
     scope: ScopeConfig = Field(default_factory=ScopeConfig, description="独立控制哪些群或人启用见闻")
     show_advanced: bool = Field(
         default=False,
@@ -275,7 +331,7 @@ class Config(PluginConfigBase):
         default=5,
         ge=0,
         le=23,
-        description="逻辑日切换小时",
+        description="仅兼容旧配置，运行时按本地自然日。",
         json_schema_extra={"label": "作息换日点", "hidden": True},
     )
     max_items: int = Field(
@@ -421,7 +477,7 @@ class Config(PluginConfigBase):
         description="/总结 群内 时最多拉取当天多少条聊天记录。",
         json_schema_extra={
             "label": "群总结消息上限",
-            "hint": "单位：条聊天消息（默认 500 条）。只取今天逻辑日内的消息。",
+            "hint": "单位：条聊天消息（默认 500 条）。只取本地自然日内的消息。",
         },
     )
     summary_max_chars: int = Field(

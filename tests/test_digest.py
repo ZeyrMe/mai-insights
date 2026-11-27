@@ -3,8 +3,8 @@ from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-import pytest
 from conftest import module
+from test_mai_insights.config_models import TargetRule
 
 
 def make(tmp_path):
@@ -36,7 +36,12 @@ async def test_collection_uses_zero_models_and_batch_commits_only_after_reduce(t
     await p.prepare(force=True)
     assert p.generate.await_count >= 4
     assert all(row["digested"] for row in p.today_items())
-    assert len((await p.api_today())["data"]["items"]) == 1
+    p.scope_gate.remember(module.ChatIdentity("qq", "u", "g", "s"), 10)
+    p.config.targets = [TargetRule(chat="qq:group:g", subscribe=["*"])]
+    assert len((await p.api_today(stream_id="s"))["data"]["items"]) == 1
+    assert (await p.api_today())["data"]["items"] == []
+    p.config.targets = []
+    assert (await p.api_today(stream_id="s"))["data"]["items"] == []
     before = p.generate.await_count
     await p.prepare(force=True)
     assert p.generate.await_count == before
@@ -48,8 +53,7 @@ async def test_failed_digest_keeps_all_raw_items_pending(tmp_path):
         title="材料", summary="原文", url="https://news.example/a", published_at=p.logical_now(), source="f"
     )
     p.generate = AsyncMock(return_value="not json")
-    with pytest.raises(json.JSONDecodeError):
-        await p.prepare(force=True)
+    await p.prepare(force=True)
     assert not p.today_items()[0].get("digested")
     assert "digest_at" not in p.store.data
 
@@ -88,4 +92,19 @@ async def test_optional_search_enrichment_is_bounded_and_material_reaches_digest
     calls = [call for call in p.call_optional.await_args_list if call.args[0] == "zeyr.better-search.fetch"]
     assert len(calls) == 1
     assert "补充的正文" in p.generate.await_args_list[0].args[0]
+    assert all(row["digested"] for row in p.today_items())
+
+
+async def test_digest_does_not_mix_observation_groups_with_other_sources(tmp_path):
+    p = make(tmp_path)
+    for source, title in [("group:qq:private", "仅观察群可见"), ("public", "公开摘要")]:
+        p.add_item(title=title, summary=title, url="", published_at=p.logical_now(), source=source)
+    p.generate = AsyncMock(return_value=json.dumps({"overview": "摘要", "insights": []}))
+
+    await p.prepare(force=True)
+
+    prompts = [call.args[0] for call in p.generate.await_args_list]
+    assert len(prompts) == 2
+    assert "仅观察群可见" in prompts[0] and "公开摘要" not in prompts[0]
+    assert "公开摘要" in prompts[1] and "仅观察群可见" not in prompts[1]
     assert all(row["digested"] for row in p.today_items())

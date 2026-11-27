@@ -14,24 +14,66 @@ def plugin(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_collects_only_current_logical_day_and_deduplicates(plugin, monkeypatch):
+async def test_collects_sliding_window_with_mirror_failover_and_etag(plugin, monkeypatch):
     xml = """<rss><channel>
       <item><title>今天新闻</title><link>https://x.test/today</link><pubDate>Fri, 27 Nov 2026 09:00:00 +0800</pubDate><description><![CDATA[<b>摘要</b>]]></description></item>
       <item><title>昨天新闻</title><link>https://x.test/yesterday</link><pubDate>Thu, 26 Nov 2026 09:00:00 +0800</pubDate></item>
     </channel></rss>""".encode()
 
-    async def fake_download(url):
-        return xml
+    import httpx
+    from test_mai_insights import network
 
-    monkeypatch.setattr(plugin, "download", fake_download)
+    seen = []
+
+    def respond(request):
+        seen.append(
+            (request.url.host, request.headers.get("if-none-match"), request.headers.get("authorization"))
+        )
+        if request.url.host == "feed.test":
+            return httpx.Response(200, content=b"<title>Just a moment</title>")
+        if request.headers.get("if-none-match"):
+            return httpx.Response(304)
+        return httpx.Response(200, content=xml, headers={"etag": "v1"})
+
+    monkeypatch.setattr(
+        network.NetworkConfig, "client", lambda _: httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    )
     from test_mai_insights.config_models import Feed
 
-    plugin.config.feeds = [Feed(id="feed", url="https://feed.test/rss")]
+    plugin.config.feeds = [
+        Feed(
+            id="feed",
+            url="https://feed.test/rss",
+            mirrors=["https://mirror.test/rss"],
+            access_key="synthetic",
+        )
+    ]
     first = await plugin.collect()
     second = await plugin.collect()
     assert len(first) == len(second) == 1
     assert first[0]["title"] == "今天新闻"
     assert first[0]["summary"] == "摘要"
+    assert seen == [
+        ("feed.test", None, "Bearer synthetic"),
+        ("mirror.test", None, None),
+        ("feed.test", None, "Bearer synthetic"),
+        ("mirror.test", "v1", None),
+    ]
+
+
+def test_source_permissions_preserve_explicit_routes_and_advanced_feed_tags(plugin):
+    from test_mai_insights.config_models import Feed, Route, TargetRule
+
+    plugin.config.feeds = [Feed(rsshub_route="/feed/example", tags=["news"])]
+    plugin.config.routes = [Route(source_group_id="source", target_group_ids=["target"], source_ids=["*"])]
+    observed = {"source": "group:qq:source"}
+    assert plugin.permits(observed, ("qq", "group", "target"))
+    assert not plugin.permits(observed, ("qq", "group", "unrelated"))
+    plugin.config.targets = [
+        TargetRule(chat="qq:group:target", subscribe=["news"], exclude_sources=[observed["source"]])
+    ]
+    assert not plugin.permits(observed, ("qq", "group", "target"))
+    assert plugin.permits({"source": "/feed/example"}, ("qq", "group", "target"))
 
 
 @pytest.mark.asyncio
@@ -39,7 +81,7 @@ async def test_mark_shared_is_idempotent(plugin):
     plugin.store.data["items"].append(
         {
             "id": "item",
-            "logical_date": plugin.logical_date().isoformat(),
+            "logical_date": plugin.calendar_date().isoformat(),
             "source": "feed",
             "published_at": plugin.logical_now().isoformat(),
             "title": "x",
@@ -56,6 +98,30 @@ async def test_mark_shared_is_idempotent(plugin):
     assert len(plugin.store.data["shared"]) == 1
 
 
+def test_prune_cleans_expired_cache_rows_and_obsolete_feed_validators(plugin):
+    plugin.store.data.update(
+        {
+            "items": [
+                {"id": "old", "published_at": "2020-01-01T00:00:00+00:00"},
+                {"id": "new", "published_at": plugin.logical_now().isoformat()},
+            ],
+            "shared": {"stream:old": "receipt"},
+            "activity": {"qq:group:old": "2020-01-01T00:00:00+00:00"},
+            "cooldowns": {"qq:group:old": "2020-01-01T00:00:00+00:00"},
+            "summaries": {"2020-01-01:12:target:old": "receipt"},
+            "feed_validators": {"removed-feed": {"If-None-Match": "stale"}},
+        }
+    )
+    plugin.prune()
+    assert [row["id"] for row in plugin.store.data["items"]] == ["new"]
+    assert plugin.store.data["shared"] == {}
+    assert plugin.store.data["activity"] == {}
+    assert plugin.store.data["cooldowns"] == {}
+    assert plugin.store.data["summaries"] == {}
+    assert plugin.store.data["feed_validators"] == {}
+    assert plugin.store.dirty
+
+
 def test_local_share_cooldown(plugin):
     assert plugin.local_share_allowed("group")
     plugin.store.data["cooldowns"]["group"] = plugin.logical_now().isoformat()
@@ -67,7 +133,7 @@ async def test_summary_is_bounded_and_does_not_require_chat_context(plugin):
     plugin.store.data["items"].append(
         {
             "id": "item",
-            "logical_date": plugin.logical_date().isoformat(),
+            "logical_date": plugin.calendar_date().isoformat(),
             "source": "feed",
             "published_at": plugin.logical_now().isoformat(),
             "title": "x",
@@ -129,7 +195,7 @@ async def test_group_summary_reads_host_messages_in_ordinary_group(plugin):
     plugin.ctx.chat.get_stream_by_group_id.assert_awaited_once_with("ordinary", platform="qq")
     args = plugin.ctx.message.get_by_time_in_chat.await_args
     assert args.args[0] == "source-stream"
-    assert datetime.fromtimestamp(float(args.args[1]), plugin.zone).hour == 5
+    assert datetime.fromtimestamp(float(args.args[1]), plugin.zone).hour == 0
     assert float(args.args[2]) == plugin.logical_now().timestamp()
     plugin.ctx.send.text.assert_awaited_once_with(
         "工具总结", "destination", return_details=True, sync_to_maisaka_history=False

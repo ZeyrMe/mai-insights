@@ -6,18 +6,20 @@ import hashlib
 import html
 import json
 import re
-from datetime import datetime, timedelta
+from calendar import timegm
+from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
 import feedparser
-import httpx
 from maibot_sdk import API, Command, HookHandler, MaiBotPlugin, Tool
 from maibot_sdk.config_widgets import ConfigWidget, ConfigWidgetState
 from maibot_sdk.types import HookOrder
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from .config_models import Config
-from .ecosystem import EcosystemMixin, anchor
+from .ecosystem import ChatIdentity, EcosystemMixin, anchor
+from .network import origin, read_endpoint, verification_page
 from .runtime import StateFile, identity, render, result, send_receipt, send_succeeded, service_send
 
 
@@ -35,6 +37,18 @@ def canonical_url(url):
 
 def initial_state():
     return {"schema_version": 1, "items": [], "shared": {}, "cooldowns": {}, "outbox": {}, "summaries": {}}
+
+
+class Selection(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    item_id: str
+    text: str
+
+
+class Digest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    overview: str
+    insights: list[Selection]
 
 
 class Plugin(EcosystemMixin, MaiBotPlugin):
@@ -59,6 +73,9 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         self.digest_lock = asyncio.Lock()
         self.jobs = {}
         self.health = {}
+        self.collect_lock = asyncio.Lock()
+        self.generation = 0
+        self.next_collect = 0.0
 
     def console_text(self):
         rows = self.today_items() if self.store else []
@@ -86,11 +103,17 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         self.store = StateFile(self.ctx.paths.data_dir / "insights.json", initial_state())
         for key, default in initial_state().items():
             self.store.data.setdefault(key, default)
+        if not self.store.data.get("source_isolated_digests"):
+            for row in self.store.data["items"]:
+                row.update(prepared=False, digested=False, insight="")
+            self.store.data.pop("digest_at", None)
+            self.store.data.pop("digests", None)
+            self.store.data["source_isolated_digests"] = True
+            self.store.mark_dirty()
         self.task = asyncio.create_task(self.loop(), name="zeyr-mai-insights")
 
     async def on_unload(self):
-        if self.store:
-            self.store.save()
+        self.generation += 1
         for task in list(self.jobs.values()):
             task.cancel()
         if self.jobs:
@@ -99,17 +122,22 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             self.task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self.task
+        if self.store:
+            await self.store.flush()
 
     async def on_config_update(self, scope, config_data, version):
         self.zone = ZoneInfo(self.config.timezone)
+        self.generation += 1
+        self.next_collect = 0.0
 
     async def loop(self):
         await asyncio.sleep(3)
         while True:
             try:
                 if self.config.enabled:
-                    self.store.save()
-                    await self.collect()
+                    await self.store.flush()
+                    if asyncio.get_running_loop().time() >= self.next_collect:
+                        await self.collect()
                     await self.prepare()
                     await self.flush_outbox()
                     await self.share_one()
@@ -123,20 +151,28 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
     def logical_now(self):
         return datetime.now(self.zone)
 
-    def logical_date(self, now=None):
-        return (
-            (now or self.logical_now()).astimezone(self.zone) - timedelta(hours=self.config.day_rollover_hour)
-        ).date()
+    def calendar_date(self, now=None):
+        return (now or self.logical_now()).astimezone(self.zone).date()
 
     def today_items(self):
-        day = self.logical_date().isoformat()
-        return [row for row in self.store.data["items"] if row.get("logical_date") == day]
+        cutoff = self.logical_now().timestamp() - self.config.freshness_hours * 3600
+        return [
+            row
+            for row in self.store.data["items"]
+            if datetime.fromisoformat(row["published_at"]).timestamp() >= cutoff
+        ]
 
     def observation(self, platform, group):
         if any(anchor(row.group) == (platform, "group", group) for row in self.config.observe_groups):
             return True
         return f"{platform}:{group}" in self.config.passive_observation_groups or (
             platform == "qq" and group in self.config.passive_observation_groups
+        )
+
+    @API("is_observation_group", public=True, version="1")
+    async def api_observation_group(self, platform: str, group_id: str):
+        return result(
+            {"value": bool(self.config.enabled and group_id and self.observation(platform, group_id))}
         )
 
     async def call_optional(self, name, **kwargs):
@@ -161,44 +197,29 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             raise ValueError("插件 API 调用失败")
         return payload.get("data")
 
-    async def download(self, url):
-        if not canonical_url(url):
-            raise ValueError("RSS 地址需要 http/https")
-        async with httpx.AsyncClient(
-            follow_redirects=True, timeout=self.config.network_timeout_seconds
-        ) as client:
-            async with asyncio.timeout(self.config.network_timeout_seconds):
-                async with client.stream("GET", url) as response:
-                    response.raise_for_status()
-                    data = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        data.extend(chunk)
-                        if len(data) > self.config.max_response_bytes:
-                            raise ValueError("RSS 超过下载上限")
-                    return bytes(data)
-
-    def add_item(self, *, title, summary, url, published_at, source, persist=True):
+    def add_item(self, *, title, summary, url, published_at, source, persist=True, body=""):
         now = self.logical_now()
         if (
             published_at.tzinfo is None
-            or published_at > now
-            or self.logical_date(published_at) != self.logical_date(now)
+            or published_at.timestamp() > now.timestamp() + 300
+            or published_at.timestamp() < now.timestamp() - self.config.freshness_hours * 3600
         ):
             return None
         title, summary, url = clean(title), clean(summary), canonical_url(url)
         if not title:
             return None
         normalized_title = re.sub(r"\W+", "", title).casefold()
-        for row in self.today_items():
-            if (url and row["url"] == url) or row.get("title_key") == normalized_title:
-                row["tags"] = list(dict.fromkeys(row.get("tags", []) + self.source_tags(source)))
+        for row in self.store.data["items"]:
+            if row["source"] == source and (
+                (url and row["url"] == url) or row.get("title_key") == normalized_title
+            ):
                 return row
-        key = hashlib.sha256(f"{source}|{url}|{normalized_title}|{self.logical_date()}".encode()).hexdigest()[
-            :24
-        ]
+        key = hashlib.sha256(
+            f"{source}|{url or normalized_title}|{published_at.timestamp()}".encode()
+        ).hexdigest()[:24]
         row = {
             "id": key,
-            "logical_date": self.logical_date().isoformat(),
+            "calendar_date": self.calendar_date(published_at).isoformat(),
             "source": source,
             "published_at": published_at.isoformat(),
             "title": title[:500],
@@ -209,52 +230,170 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             "prepared": False,
             "tags": self.source_tags(source),
         }
-        self.store.data["items"] = self.today_items() + [row]
-        if persist:
-            self.store.save()
+        if body:
+            row["body"] = clean(body)[: self.config.enrich_body_chars]
+        self.store.data["items"].append(row)
+        self.store.mark_dirty()
         return row
 
     async def collect(self):
-        if not self.config.enabled:
+        if not self.config.enabled or self.collect_lock.locked():
             return []
-        for feed in self.config.feeds:
-            if not feed.enabled or not (feed.url or feed.rsshub_route):
-                continue
-            try:
-                urls = (
-                    [feed.url]
-                    if feed.url
-                    else [
-                        base.rstrip("/") + "/" + feed.rsshub_route.lstrip("/")
-                        for base in self.config.rsshub_base_urls
-                    ]
-                )
-                parsed = None
-                for url in urls:
-                    try:
-                        parsed = feedparser.parse(await self.download(url))
-                        break
-                    except Exception:
-                        continue
-                if parsed is None:
-                    raise ValueError("所有 RSSHub 地址均失败")
-                self.health[feed.id or feed.url] = "ok"
-                for entry in parsed.entries:
-                    raw_date = entry.get("published") or entry.get("updated")
-                    published = self.parse_date(raw_date)
-                    if not published or not canonical_url(entry.get("link", "")):
-                        continue
-                    self.add_item(
-                        title=entry.get("title", ""),
-                        summary=entry.get("summary", ""),
-                        url=entry.get("link", ""),
-                        published_at=published,
-                        source=feed.id or feed.url,
-                    )
-            except Exception as exc:
-                self.health[feed.id or feed.url] = type(exc).__name__
-                self.ctx.logger.warning("RSS %s 采集失败：%s", feed.id, type(exc).__name__)
+        async with self.collect_lock:
+            generation = self.generation
+            self.next_collect = asyncio.get_running_loop().time() + self.config.collect_interval_minutes * 60
+            limit = asyncio.Semaphore(self.config.collect_concurrency)
+            async with self.config.network.client() as client:
+
+                async def one(feed):
+                    async with limit:
+                        await self.collect_feed(client, feed, generation)
+
+                await asyncio.gather(*(one(feed) for feed in self.config.feeds if feed.enabled))
+            self.prune()
+            await self.store.flush()
         return self.today_items()
+
+    def feed_endpoints(self, feed):
+        urls = (
+            [feed.url, *feed.mirrors]
+            if feed.url or feed.mirrors
+            else [
+                base.rstrip("/") + "/" + feed.rsshub_route.lstrip("/")
+                for base in self.config.rsshub_base_urls
+                if feed.rsshub_route
+            ]
+        )
+        source = feed.id or feed.url or feed.rsshub_route or (feed.mirrors[0] if feed.mirrors else "")
+        return source, list(dict.fromkeys(filter(None, urls)))
+
+    @staticmethod
+    def validator_key(feed, source, url):
+        identity = (source, url, feed.access_key, [(row.name, row.value) for row in feed.headers])
+        return hashlib.sha256(repr(identity).encode()).hexdigest()
+
+    async def collect_feed(self, client, feed, generation):
+        source, urls = self.feed_endpoints(feed)
+        if not source or not urls:
+            return
+        validators = self.store.data.setdefault("feed_validators", {})
+        try:
+            async with asyncio.timeout(self.config.network.total_timeout_seconds):
+                for url in urls:
+                    if generation != self.generation or not self.config.enabled:
+                        return
+                    key = self.validator_key(feed, source, url)
+                    headers = {"User-Agent": self.config.network.user_agent}
+                    headers.update(validators.get(key, {}))
+                    try:
+                        if origin(url) == origin(urls[0]):
+                            headers.update({row.name: row.value for row in feed.headers if row.name})
+                            if feed.access_key:
+                                headers["Authorization"] = f"Bearer {feed.access_key}"
+                        status, body, response_headers = await read_endpoint(
+                            client,
+                            url,
+                            budget=self.config.network_timeout_seconds,
+                            max_bytes=self.config.max_response_bytes,
+                            headers=headers,
+                            allow_not_modified=bool(validators.get(key)),
+                        )
+                        if status == 304:
+                            self.health[source] = "ok"
+                            return
+                        parsed = await asyncio.to_thread(feedparser.parse, body)
+                        if (
+                            verification_page(body)
+                            or not parsed.version
+                            or (parsed.bozo and not parsed.entries)
+                        ):
+                            raise ValueError("invalid_feed")
+                    except Exception as exc:
+                        self.health[source] = type(exc).__name__
+                        continue
+                    if generation != self.generation or not self.config.enabled:
+                        return
+                    for entry in parsed.entries:
+                        stamp = entry.get("published_parsed") or entry.get("updated_parsed")
+                        try:
+                            link = canonical_url(entry.get("link", ""))
+                            published = datetime.fromtimestamp(timegm(stamp), UTC) if stamp else None
+                        except (ValueError, TypeError, OverflowError):
+                            continue
+                        if not published or not link:
+                            continue
+                        content = next(
+                            (part.value for part in entry.get("content", []) if part.get("value")), ""
+                        )
+                        self.add_item(
+                            title=entry.get("title", ""),
+                            summary=entry.get("summary", ""),
+                            url=link,
+                            published_at=published,
+                            source=source,
+                            body=content,
+                        )
+                    validators[key] = {
+                        name: response_headers[value]
+                        for name, value in (("If-None-Match", "ETag"), ("If-Modified-Since", "Last-Modified"))
+                        if value in response_headers
+                    }
+                    self.store.mark_dirty()
+                    self.health[source] = "ok"
+                    return
+        except TimeoutError:
+            self.health[source] = "timeout"
+
+    def prune(self):
+        cutoff = self.logical_now().timestamp() - self.config.retention_hours * 3600
+        dirty = False
+        for name, field in (("items", "published_at"), ("digests", "at")):
+            if name in self.store.data:
+                current = self.store.data[name]
+                kept = [
+                    row
+                    for row in current
+                    if row.get(field) and datetime.fromisoformat(row[field]).timestamp() >= cutoff
+                ]
+                if len(kept) != len(current):
+                    self.store.data[name] = kept
+                    dirty = True
+
+        item_ids = {row["id"] for row in self.store.data.get("items", [])}
+        shared = self.store.data.setdefault("shared", {})
+        for key in list(shared):
+            if key.rsplit(":", 1)[-1] not in item_ids:
+                del shared[key]
+                dirty = True
+
+        for name in ("activity", "cooldowns", "summaries"):
+            records = self.store.data.get(name, {})
+            for key, stamp in list(records.items()):
+                try:
+                    when = (
+                        datetime.fromisoformat(key[:10]).replace(tzinfo=self.zone)
+                        if name == "summaries"
+                        else datetime.fromisoformat(stamp)
+                    )
+                    expired = when.timestamp() < cutoff
+                except (TypeError, ValueError):
+                    expired = True
+                if expired:
+                    del records[key]
+                    dirty = True
+
+        feeds = set()
+        for feed in self.config.feeds:
+            source, urls = self.feed_endpoints(feed)
+            feeds.update(self.validator_key(feed, source, url) for url in urls)
+        validators = self.store.data.setdefault("feed_validators", {})
+        for key in list(validators):
+            if key not in feeds:
+                del validators[key]
+                dirty = True
+
+        if dirty:
+            self.store.mark_dirty()
 
     def parse_date(self, value):
         if not value:
@@ -288,7 +427,9 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                 ),
                 ["default"],
             )
-        return next((feed.tags for feed in self.config.feeds if source in (feed.id, feed.url)), ["default"])
+        return next(
+            (feed.tags for feed in self.config.feeds if source == self.feed_endpoints(feed)[0]), ["default"]
+        )
 
     def split_material(self, rows):
         chunks, current, size = [], [], 0
@@ -325,10 +466,34 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             raise ValueError("中间摘要过长，保留全部原料和处理游标")
         return text
 
+    async def digest_source(self, rows):
+        maps = [await self.digest_chunk("\n".join(chunk)) for chunk in self.split_material(rows)]
+        while len(maps) > 1:
+            groups = [maps[pos : pos + 2] for pos in range(0, len(maps), 2)]
+            maps = [
+                await self.digest_chunk("\n".join(group)) if len(group) > 1 else group[0] for group in groups
+            ]
+        raw = maps[0].strip()
+        if raw.startswith("```"):
+            raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0]
+        try:
+            output = Digest.model_validate_json(raw)
+        except ValidationError:
+            raise ValueError("摘要不是有效 JSON") from None
+        ids = {selected.item_id for selected in output.insights}
+        if (
+            len(ids) != len(output.insights)
+            or ids - {row["id"] for row in rows}
+            or any(not selected.text.strip() for selected in output.insights)
+        ):
+            raise ValueError("摘要返回了无效或重复的条目编号")
+        return output
+
     async def prepare(self, force=False):
-        if self.digest_lock.locked():
+        if self.digest_lock.locked() or not self.config.enabled:
             return
         async with self.digest_lock:
+            generation = self.generation
             now = self.logical_now()
             stamp = self.store.data.get("digest_at")
             if (
@@ -352,59 +517,37 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                     extra = await self.call_optional("zeyr.better-search.fetch", url=row["url"])
                     if extra and extra.get("text"):
                         row["body"] = str(extra["text"])[: self.config.enrich_body_chars]
-            maps = []
-            for chunk in self.split_material(rows):
-                maps.append(await self.digest_chunk("\n".join(chunk)))
-            # Hierarchical reduction keeps every map covered without a single unbounded prompt.
-            while len(maps) > 1:
-                groups, group, size = [], [], 0
-                for value in maps:
-                    if len(value) > self.config.batch_max_chars // 2:
-                        raise ValueError("中间摘要超过安全合并容量，保留游标等待重试")
-                    if group and size + len(value) > self.config.batch_max_chars:
-                        groups.append(group)
-                        group, size = [], 0
-                    group.append(value)
-                    size += len(value)
-                if group:
-                    groups.append(group)
-                if len(groups) >= len(maps):
-                    raise ValueError("摘要分段无法收敛，请调整 batch_max_chars")
-                maps = [await self.digest_chunk("\n".join(group)) for group in groups]
-            raw = maps[0].strip()
-            if raw.startswith("```"):
-                raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0]
-            output = json.loads(raw)
-            if (
-                not isinstance(output, dict)
-                or not isinstance(output.get("overview"), str)
-                or not isinstance(output.get("insights", []), list)
-            ):
-                raise ValueError("批次输出必须是 overview / insights 结构")
-            # Only existing items can be selected; no model-created IDs or links are accepted.
-            if any(row["logical_date"] != self.logical_date().isoformat() for row in rows):
-                return
-            indexed = {row["id"]: row for row in rows}
-            for selected in output.get("insights", [])[: self.config.max_insights_per_digest]:
-                if (
-                    isinstance(selected, dict)
-                    and selected.get("item_id") in indexed
-                    and isinstance(selected.get("text"), str)
-                    and selected["text"].strip()
-                ):
-                    indexed[selected["item_id"]].update(insight=selected["text"][:1000], prepared=True)
+            by_source = {}
             for row in rows:
-                row["digested"] = True
-            self.store.data.setdefault("digests", []).append(
-                {
-                    "logical_date": self.logical_date().isoformat(),
-                    "overview": output["overview"],
-                    "item_ids": [row["id"] for row in rows],
-                    "at": now.isoformat(),
-                }
-            )
+                by_source.setdefault(row["source"], []).append(row)
+            outputs = []
+            try:
+                for source_rows in by_source.values():
+                    outputs.append((source_rows, await self.digest_source(source_rows)))
+            except ValueError as exc:
+                self.ctx.logger.warning("见闻整理未完成，保留原始条目等待重试：%s", exc)
+                return
+            if generation != self.generation or not self.config.enabled:
+                return
+            digests = self.store.data.setdefault("digests", [])
+            remaining = self.config.max_insights_per_digest
+            for source_rows, output in outputs:
+                indexed = {row["id"]: row for row in source_rows}
+                for selected in output.insights[:remaining]:
+                    indexed[selected.item_id].update(insight=selected.text[:1000], prepared=True)
+                    remaining -= 1
+                for row in source_rows:
+                    row["digested"] = True
+                digests.append(
+                    {
+                        "calendar_date": self.calendar_date().isoformat(),
+                        "overview": output.overview,
+                        "item_ids": list(indexed),
+                        "at": now.isoformat(),
+                    }
+                )
             self.store.data["digest_at"] = now.isoformat()
-            self.store.save()
+            await self.store.commit()
 
     async def get_config_widget_state(self):
         states = await super().get_config_widget_state()
@@ -446,11 +589,14 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         if not await self.in_scope(message, **kwargs):
             return {"action": "continue"}
         platform, user, group, _ = identity(message)
+        if message.get("is_bot") or message.get("is_self"):
+            return {"action": "continue"}
         bot = await self.call_optional("zeyr.mai-circle.is_bot", platform=platform, user_id=user)
         if bot and bot.get("value"):
             return {"action": "continue"}
         target = f"{platform}:group:{group}" if group else f"{platform}:private:{user}"
         self.store.data.setdefault("activity", {})[target] = self.logical_now().isoformat()
+        self.store.mark_dirty()
         if not group or not self.observation(platform, group):
             return {"action": "continue"}
         text = clean(message.get("processed_plain_text") or "")
@@ -475,7 +621,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                 )
         return {"action": "continue"}
 
-    def local_share_allowed(self, target):
+    def local_share_allowed(self, target, *, require_window=True):
         stamp = self.store.data.setdefault("cooldowns", {}).get(target)
         # Explicit targets are mandatory; compatibility callers with opaque names use legacy local tests only.
         try:
@@ -497,7 +643,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         hour = self.logical_now().hour
         start, end = self.config.fallback_open_start_hour, self.config.fallback_open_end_hour
         in_window = start <= hour < end if start < end else hour >= start or hour < end
-        return in_window and (
+        return (in_window or not require_window) and (
             not stamp
             or self.logical_now()
             >= datetime.fromisoformat(stamp) + timedelta(minutes=self.config.share_cooldown_minutes)
@@ -521,6 +667,25 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             else item["source"] in route.source_ids or "*" in route.source_ids
         )
 
+    def permits(self, item, chat):
+        source = item["source"]
+        if chat[1] not in ("group", "private") or not chat[2]:
+            return False
+        rules = [rule for rule in self.config.targets if anchor(rule.chat) == chat]
+        if rules:
+            if any(source in rule.exclude_sources for rule in rules):
+                return False
+            return any(
+                "*" in rule.subscribe or set(rule.subscribe) & set(self.source_tags(source)) for rule in rules
+            )
+        platform, kind, value = chat
+        if kind != "group":
+            return False
+        return any(
+            route.platform == platform and value in route.target_group_ids and self.matches(item, route)
+            for route in self.config.routes
+        )
+
     async def share_one(self):
         if not self.config.enabled or not self.config.share_enabled:
             return False
@@ -538,9 +703,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                 candidates = [
                     row
                     for row in self.today_items()
-                    if row.get("prepared")
-                    and row["source"] not in target.exclude_sources
-                    and ("*" in target.subscribe or set(target.subscribe) & set(row.get("tags", ["default"])))
+                    if row.get("prepared") and self.permits(row, (platform, kind, value))
                 ]
                 stream = await self.resolve_stream(
                     platform,
@@ -551,7 +714,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                     continue
                 for row in candidates:
                     if f"{stream}:{row['id']}" not in self.store.data["shared"] and self.local_share_allowed(
-                        target.chat
+                        target.chat, require_window=False
                     ):
                         if await self.send_item(row, stream, target.chat):
                             return True
@@ -560,6 +723,8 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                     item for item in self.today_items() if item.get("prepared") and self.matches(item, route)
                 ]:
                     for group in route.target_group_ids:
+                        if not self.permits(row, (route.platform, "group", group)):
+                            continue
                         target = f"{route.platform}:group:{group}"
                         if not await self.target_in_scope(route.platform, group_id=group):
                             continue
@@ -580,10 +745,14 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
 
     async def send_item(self, item, stream, target):
         lease, sent, receipt = None, False, ""
+        generation = self.generation
         try:
+            if not self.config.enabled or not self.config.share_enabled:
+                return False
             async with asyncio.timeout(0.4):
                 installed = await self.ctx.api.get("zeyr.mai-day.reserve_share", version="1")
-            if installed:
+            day = await self.call_optional("zeyr.mai-day.get_state", stream_id=stream) if installed else None
+            if installed and (not day or day.get("phase") != "disabled"):
                 reservation = await self.call("zeyr.mai-day.reserve_share", stream_id=stream)
                 if not reservation or not reservation.get("value"):
                     return False
@@ -596,7 +765,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                 )
             if not isinstance(generated, dict) or not generated.get("success") or not generated.get("text"):
                 return False
-            if item.get("logical_date", self.logical_date().isoformat()) != self.logical_date().isoformat():
+            if generation != self.generation or not self.config.enabled or not self.config.share_enabled:
                 return False
             text = generated["text"].strip()
             if lease:
@@ -605,6 +774,8 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                 )
                 if not authorization or not authorization.get("value"):
                     return False
+            if generation != self.generation or not self.config.enabled or not self.config.share_enabled:
+                return False
             response = await self.ctx.send.text(
                 text, stream, return_details=True, sync_to_maisaka_history=True
             )
@@ -621,7 +792,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                         "text": text,
                         "item_id": item["id"],
                     }
-                    self.store.save()
+                await self.store.commit()
             return sent
         except Exception:
             return False
@@ -640,7 +811,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         if target:
             self.store.data["shared"][f"{target}:{item_id}"] = receipt
             self.store.data.setdefault("cooldowns", {})[target] = self.logical_now().isoformat()
-        self.store.save()
+        self.store.mark_dirty()
 
     async def flush_outbox(self):
         for key, payload in list(self.store.data.setdefault("outbox", {}).items()):
@@ -657,7 +828,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             except Exception:
                 continue
             del self.store.data["outbox"][key]
-            self.store.save()
+            await self.store.commit()
 
     @Tool(
         "query_today_insights",
@@ -668,25 +839,38 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
     async def query_insights(self, topic="", **kwargs):
         if not await self.in_scope(**kwargs):
             return result(error="当前会话不在插件生效范围")
-        rows = [row for row in self.today_items() if row.get("prepared")] if self.config.enabled else []
+        chat = ChatIdentity.from_message(kwargs.get("message") or kwargs, str(kwargs.get("stream_id") or ""))
+        chat = self.scope_gate.routes.get(chat.stream_id, chat) if chat.kind == "unknown" else chat
+        target = (chat.platform, chat.kind, chat.group_id or chat.user_id)
+        rows = (
+            [row for row in self.today_items() if row.get("prepared") and self.permits(row, target)]
+            if self.config.enabled
+            else []
+        )
         if topic:
             rows = [row for row in rows if topic.casefold() in (row["title"] + row["summary"]).casefold()]
-        return result({"logical_date": self.logical_date().isoformat(), "items": rows})
+        return result({"calendar_date": self.calendar_date().isoformat(), "items": rows})
 
     @API("get_today_insights", public=True, version="1")
     async def api_today(self, limit=3, topic="", **kwargs):
         try:
+            stream_id = str(kwargs.get("stream_id") or "")
+            chat = self.scope_gate.routes.get(stream_id) if stream_id else None
+            if not chat or not await self.in_scope(stream_id=stream_id):
+                return result({"calendar_date": self.calendar_date().isoformat(), "items": []})
+            target = (chat.platform, chat.kind, chat.group_id or chat.user_id)
             rows = (
                 [
                     row
                     for row in self.today_items()
                     if row.get("prepared")
+                    and self.permits(row, target)
                     and (not topic or topic.casefold() in (row["title"] + row["insight"]).casefold())
                 ][: max(1, min(int(limit), self.config.max_items))]
                 if self.config.enabled
                 else []
             )
-            return result({"logical_date": self.logical_date().isoformat(), "items": rows})
+            return result({"calendar_date": self.calendar_date().isoformat(), "items": rows})
         except (ValueError, TypeError):
             return result(error="limit 必须是整数")
 
@@ -700,6 +884,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         ):
             return result(error="需要当天存在的 item_id、stream_id 和成功 receipt_id")
         self.mark_delivery(item_id, stream_id, receipt_id)
+        await self.store.flush()
         return result({"marked": True, "key": f"{stream_id}:{item_id}"})
 
     async def summary(self, source="all"):
@@ -712,7 +897,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         digests = [
             row
             for row in self.store.data.get("digests", [])
-            if row["logical_date"] == self.logical_date().isoformat()
+            if datetime.fromisoformat(row["at"]).astimezone(self.zone).date() == self.calendar_date()
         ]
         if source == "all" and digests:
             return "\n".join(row["overview"] for row in digests)[-self.config.summary_max_chars :]
@@ -722,7 +907,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         elif source != "all":
             rows = [row for row in rows if row["source"] == source]
         if not rows:
-            return "当前逻辑日没有符合条件的资料。"
+            return "最近没有符合条件的资料。"
         material = json.dumps(
             [{key: row[key] for key in ("title", "summary", "source", "url")} for row in rows],
             ensure_ascii=False,
@@ -732,9 +917,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
 
     async def group_summary(self, stream):
         now = self.logical_now()
-        start = datetime.combine(self.logical_date(now), datetime.min.time(), self.zone) + timedelta(
-            hours=self.config.day_rollover_hour
-        )
+        start = datetime.combine(self.calendar_date(now), datetime.min.time(), self.zone)
         # Host 1.4.8 converts these values with float(), despite SDK's str annotations.
         async with asyncio.timeout(self.config.network_timeout_seconds):
             response = await self.ctx.message.get_by_time_in_chat(
@@ -761,7 +944,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                 {"user": user, "text": text[:2000], "time": row.get("timestamp") or row.get("time")}
             )
         if not material:
-            return "当前逻辑日没有符合条件的资料。"
+            return "今天没有符合条件的资料。"
         text = await self.generate(
             render(
                 self.config.summary_instruction, material=json.dumps(material, ensure_ascii=False)[-30000:]
@@ -794,7 +977,10 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             f"group:{platform}:{source_group}" if scope == "群内" else "feeds" if scope == "全网" else "all"
         )
         try:
+            generation = self.generation
             text = await self.summary(source)
+            if generation != self.generation or not self.config.enabled:
+                return False, "配置已更新，本次总结已取消", 1
             response = await service_send(
                 self.ctx, text, stream_id, return_details=True, sync_to_maisaka_history=False
             )
@@ -804,6 +990,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             return False, "总结生成失败，可稍后重试", 1
 
     async def scheduled_summaries(self):
+        generation = self.generation
         now = self.logical_now()
         if now.hour not in self.config.summary_hours:
             return
@@ -818,12 +1005,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             key = f"{now.date()}:{now.hour}:target:{target.chat}"
             if key in self.store.data.setdefault("summaries", {}):
                 continue
-            rows = [
-                row
-                for row in self.today_items()
-                if row["source"] not in target.exclude_sources
-                and ("*" in target.subscribe or set(target.subscribe) & set(row.get("tags", ["default"])))
-            ]
+            rows = [row for row in self.today_items() if self.permits(row, (platform, kind, value))]
             if not rows:
                 continue
             parts = [
@@ -836,7 +1018,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                 group_id=value if kind == "group" else "",
                 user_id=value if kind == "private" else "",
             )
-            if stream:
+            if stream and self.config.enabled and generation == self.generation:
                 sent = await service_send(
                     self.ctx, text, stream, return_details=True, sync_to_maisaka_history=False
                 )
@@ -857,6 +1039,8 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             if not stream:
                 continue
             text = await self.summary(target.source)
+            if generation != self.generation or not self.config.enabled:
+                return
             response = await service_send(
                 self.ctx, text, stream, return_details=True, sync_to_maisaka_history=False
             )

@@ -3,7 +3,7 @@
   "id": "zeyr.mai-insights",
   "version": "0.2.0",
   "name": "麦麦见闻（资讯订阅与群聊总结）",
-  "description": "订阅 RSS/RSSHub 资讯与 QQ 观察群话题，后台自动分批整理，支持空闲时主动分享到活跃群聊，以及定时或 /总结 命令输出客观聊天总结。观察群严格静音只采不发，支持群聊/私聊目标、白名单与 WebUI 管理。",
+  "description": "订阅 RSS / Atom 内容与 QQ 观察群话题，后台自动分批整理，支持空闲时主动分享到活跃群聊，以及定时或 /总结 命令输出客观聊天总结。观察群只采不发，支持群聊和私聊目标、白名单与 WebUI 管理。",
   "author": {
     "name": "zeyr",
     "url": "https://github.com/ZeyrMe"
