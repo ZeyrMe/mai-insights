@@ -105,7 +105,15 @@ python3.13 -m venv .venv
 
 </details>
 
-## 同系列插件
+## 联动与同系列插件
+
+本插件可单独使用；与同系列插件一起安装时会自动联动：
+
+- **搭配 `mai-day`**：主动分享仅在非睡眠的 `open` 空闲时段且目标群近期有人活跃时申请发送，确认送达后自动把分享内容记入当天生活动态；睡着期间也能安全发出 `/总结` 与定时总结。
+- **搭配 `better-search`**：在整批汇总前自动抓取有限条数链接的正文内容补充给整理模型，未安装或抓取失败时自动退回 RSS 原带摘要。
+- **搭配 `mai-circle`**：观察群采集时自动跳过已知其他 Bot 的消息；生效范围支持 `@set:` / `@tag:`，未单独配置 `admins` 时继承 `mai-circle` 管理员名单。
+
+同系列插件：
 
 - [麦设（mai-profile）](https://github.com/ZeyrMe/mai-profile) — 一个更加灵活的麦麦人设扩展
 - [群关系（mai-circle）](https://github.com/ZeyrMe/mai-circle) — 可以自定义的人物标识和好感度系统
