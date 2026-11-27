@@ -1118,6 +1118,23 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                 self.store.data["summaries"][key] = send_receipt(response, key)
                 self.store.save()
 
+    @HookHandler("maisaka.planner.before_request", order=HookOrder.LATE)
+    async def planner(self, session_id="", **kwargs):
+        route = self.observation_streams.get(session_id)
+        if not self.config.enabled or not route or not self.observation(route[0], route[2]):
+            return {"action": "continue"}
+        if session_id not in self.frequency.owned:
+            await self.silence_observation(session_id, *route)
+        tools = [
+            tool
+            for tool in kwargs.get("tool_definitions", [])
+            if tool.get("function", {}).get("name") not in ("reply", "send_emoji")
+        ]
+        return {
+            "action": "continue",
+            "modified_kwargs": {**kwargs, "session_id": session_id, "tool_definitions": tools},
+        }
+
     @HookHandler("send_service.before_send", order=HookOrder.LATE)
     async def guard_send(self, message=None, **kwargs):
         platform, _, group, _ = identity(message or {})
