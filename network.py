@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
+import socket
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.request import getproxies_environment, proxy_bypass_environment
 
 import httpx
 from maibot_sdk import Field, PluginConfigBase
@@ -64,6 +68,115 @@ def origin(url):
     return parts.scheme, parts.hostname.lower(), parts.port or (443 if parts.scheme == "https" else 80)
 
 
+class UnsafeTarget(ValueError):
+    pass
+
+
+def public_host(host):
+    host = host.rstrip(".").lower()
+    if (
+        "%" in host
+        or host == "localhost"
+        or host.endswith((".localhost", ".local", ".internal", ".home", ".lan"))
+    ):
+        raise UnsafeTarget("禁止访问本地或内网地址")
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        if "." not in host:
+            raise UnsafeTarget("禁止访问本地名称") from None
+        return
+    if (
+        not address.is_global
+        or address.is_multicast
+        or (getattr(address, "ipv4_mapped", None) and not address.ipv4_mapped.is_global)
+    ):
+        raise UnsafeTarget("禁止访问非公网地址")
+
+
+def public_proxy(url):
+    """Select an environment proxy using the hostname before DNS pinning."""
+    parts = urlsplit(url)
+    proxies = getproxies_environment()
+    if proxy_bypass_environment(parts.netloc, proxies):
+        return None
+    proxy = proxies.get(parts.scheme) or proxies.get("all")
+    return f"http://{proxy}" if proxy and "://" not in proxy else proxy
+
+
+async def pinned_url(url):
+    parsed = urlsplit(url)
+    origin(url)
+    public_host(parsed.hostname)
+    host = parsed.hostname
+    records = await asyncio.to_thread(
+        socket.getaddrinfo,
+        host,
+        parsed.port or (443 if parsed.scheme == "https" else 80),
+        type=socket.SOCK_STREAM,
+    )
+    if not records:
+        raise ValueError("域名没有可用公网地址")
+    for record in records:
+        public_host(record[4][0])
+    address = records[0][4][0]
+    authority = f"[{address}]" if ":" in address else address
+    if parsed.port:
+        authority += f":{parsed.port}"
+    # Connect to the validated IP to prevent a second DNS lookup/rebinding, retaining TLS SNI and Host.
+    return urlunsplit((parsed.scheme, authority, parsed.path, parsed.query, "")), parsed.netloc, host
+
+
+def public_client(config, url):
+    proxy = (
+        public_proxy(url)
+        if config.proxy_mode == "env"
+        else config.proxy_url
+        if config.proxy_mode == "proxy_url"
+        else None
+    )
+    if proxy:
+        return httpx.AsyncClient(proxy=proxy, trust_env=config.proxy_mode == "env"), proxy
+    return httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(trust_env=config.proxy_mode == "env")), None
+
+
+def pinned_request(authority, hostname, proxy):
+    # CONNECT targets the validated IP. The original hostname is still used to verify TLS.
+    async def restore_tunnel_hostname(event, info):
+        if event == "proxy.start_tls.started":
+            info["server_hostname"] = hostname
+
+    extensions = (
+        {"trace": restore_tunnel_hostname}
+        if proxy and urlsplit(proxy).scheme in ("http", "https", "")
+        else {"sni_hostname": hostname}
+    )
+    return {"Host": authority, "Connection": "close"}, extensions
+
+
+@asynccontextmanager
+async def endpoint_stream(client, method, url, headers, payload, budget, public_config):
+    if public_config is None:
+        async with client.stream(
+            method, url, headers=headers, json=payload, follow_redirects=False, timeout=budget
+        ) as response:
+            yield response
+        return
+    pinned, authority, hostname = await pinned_url(url)
+    redirected, proxy = public_client(public_config, url)
+    async with redirected:
+        pinned_headers, extensions = pinned_request(authority, hostname, proxy)
+        async with redirected.stream(
+            "GET",
+            pinned,
+            headers={"User-Agent": public_config.user_agent, **pinned_headers},
+            extensions=extensions,
+            follow_redirects=False,
+            timeout=budget,
+        ) as response:
+            yield response
+
+
 def retry_delay(value, *, fallback=0.25):
     if not value:
         return fallback
@@ -92,7 +205,16 @@ def verification_page(body):
 
 
 async def read_endpoint(
-    client, url, *, budget, max_bytes, headers=None, method="GET", payload=None, allow_not_modified=False
+    client,
+    url,
+    *,
+    budget,
+    max_bytes,
+    headers=None,
+    method="GET",
+    payload=None,
+    allow_not_modified=False,
+    public_redirects=None,
 ):
     allowed = origin(url)
     clock = asyncio.get_running_loop()
@@ -100,26 +222,30 @@ async def read_endpoint(
     current = url
     retried = False
     hops = 0
+    public_config = None
+    can_redirect = public_redirects is not None and all(
+        name.lower() in {"user-agent", "if-none-match", "if-modified-since"} for name in (headers or {})
+    )
     async with asyncio.timeout_at(deadline):
         while True:
             wait = None
             try:
-                async with client.stream(
-                    method, current, headers=headers, json=payload, follow_redirects=False, timeout=budget
+                async with endpoint_stream(
+                    client, method, current, headers, payload, budget, public_config
                 ) as response:
                     if response.status_code in (301, 302, 303, 307, 308):
                         destination = urljoin(current, response.headers.get("location", ""))
-                        if (
-                            not response.headers.get("location")
-                            or origin(destination) != allowed
-                            or hops >= 4
-                            or method != "GET"
-                        ):
+                        if not response.headers.get("location") or hops >= 4 or method != "GET":
                             raise NetworkFailure("redirect_denied")
+                        target = origin(destination)
+                        if target != allowed:
+                            if not can_redirect or (origin(current)[0] == "https" and target[0] == "http"):
+                                raise NetworkFailure("redirect_denied")
+                            public_config = public_redirects
                         hops += 1
                         current = destination
                         continue
-                    if response.status_code == 304 and allow_not_modified:
+                    if response.status_code == 304 and allow_not_modified and public_config is None:
                         return 304, b"", response.headers
                     if response.status_code in (429, 502, 503, 504) and method == "GET" and not retried:
                         wait = retry_delay(response.headers.get("Retry-After"))
@@ -130,7 +256,13 @@ async def read_endpoint(
                             if len(data) + len(chunk) > max_bytes:
                                 raise NetworkFailure("too_large")
                             data.extend(chunk)
-                        return response.status_code, bytes(data), response.headers
+                        metadata = response.headers
+                        if public_config is not None:
+                            # Validators belong to the final URL, never to the configured origin.
+                            metadata = httpx.Headers(metadata)
+                            metadata.pop("etag", None)
+                            metadata.pop("last-modified", None)
+                        return response.status_code, bytes(data), metadata
             except (httpx.TransportError, httpx.TimeoutException):
                 if method != "GET" or retried:
                     raise

@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from .config_models import Config
 from .ecosystem import ChatIdentity, EcosystemMixin, anchor
+from .frequency_lease import FrequencyLease, peer_state, yield_peer
 from .network import origin, read_endpoint, verification_page
 from .runtime import StateFile, identity, render, result, send_receipt, send_succeeded, service_send
 
@@ -76,6 +77,8 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         self.collect_lock = asyncio.Lock()
         self.generation = 0
         self.next_collect = 0.0
+        self.frequency = FrequencyLease()
+        self.observation_streams = {}
 
     def console_text(self):
         rows = self.today_items() if self.store else []
@@ -122,6 +125,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             self.task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self.task
+        await self.frequency.release(self.ctx)
         if self.store:
             await self.store.flush()
 
@@ -129,11 +133,13 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         self.zone = ZoneInfo(self.config.timezone)
         self.generation += 1
         self.next_collect = 0.0
+        await self.sync_observation_frequency()
 
     async def loop(self):
         await asyncio.sleep(3)
         while True:
             try:
+                await self.sync_observation_frequency()
                 if self.config.enabled:
                     await self.store.flush()
                     if asyncio.get_running_loop().time() >= self.next_collect:
@@ -174,6 +180,56 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         return result(
             {"value": bool(self.config.enabled and group_id and self.observation(platform, group_id))}
         )
+
+    @API("observation_frequency_owner", public=True, version="1")
+    async def api_frequency_owner(self, stream_id: str, platform: str, group_id: str):
+        return result(
+            {
+                "frequency_owner": stream_id in self.frequency.owned
+                or bool(self.config.enabled and group_id and self.observation(platform, group_id)),
+            }
+        )
+
+    @API("yield_frequency", public=True, version="1")
+    async def api_yield_frequency(self, stream_id: str):
+        if not stream_id:
+            return result(error="需要会话标识")
+        return result({"released": await self.frequency.release(self.ctx, stream_id)})
+
+    async def silence_observation(self, stream, platform, user, group):
+        revision = self.frequency.revision
+        if (
+            not self.config.enabled
+            or not self.observation(platform, group)
+            or not await self.target_in_scope(platform, group, user, stream)
+        ):
+            await self.frequency.release(self.ctx, stream)
+            return
+        day = await peer_state(self.ctx, "zeyr.mai-day.get_state", stream_id=stream)
+        if day is None or (day and day.get("frequency_owner", day.get("phase") != "disabled")):
+            await self.frequency.release(self.ctx, stream)
+            return
+        if self.config.enabled and self.observation(platform, group):
+            await self.frequency.apply(
+                self.ctx,
+                stream,
+                0.0,
+                revision=revision,
+                handoff=lambda stream: yield_peer(self.ctx, "mai-circle", stream),
+            )
+
+    async def sync_observation_frequency(self):
+        if not self.config.enabled:
+            await self.frequency.release(self.ctx)
+            return
+        for stream, (platform, user, group) in list(self.observation_streams.items()):
+            if not self.observation(platform, group):
+                if await self.frequency.release(self.ctx, stream):
+                    self.observation_streams.pop(stream, None)
+                continue
+            await self.silence_observation(stream, platform, user, group)
+        for stream in self.frequency.owned.keys() - self.observation_streams.keys():
+            await self.frequency.release(self.ctx, stream)
 
     async def call_optional(self, name, **kwargs):
         try:
@@ -286,7 +342,8 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                     headers = {"User-Agent": self.config.network.user_agent}
                     headers.update(validators.get(key, {}))
                     try:
-                        if origin(url) == origin(urls[0]):
+                        primary_origin = origin(url) == origin(urls[0])
+                        if primary_origin:
                             headers.update({row.name: row.value for row in feed.headers if row.name})
                             if feed.access_key:
                                 headers["Authorization"] = f"Bearer {feed.access_key}"
@@ -297,6 +354,11 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                             max_bytes=self.config.max_response_bytes,
                             headers=headers,
                             allow_not_modified=bool(validators.get(key)),
+                            public_redirects=(
+                                self.config.network
+                                if not (primary_origin and (feed.headers or feed.access_key))
+                                else None
+                            ),
                         )
                         if status == 304:
                             self.health[source] = "ok"
@@ -588,7 +650,15 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         message = message or {}
         if not await self.in_scope(message, **kwargs):
             return {"action": "continue"}
-        platform, user, group, _ = identity(message)
+        platform, user, group, stream = identity(message)
+        if stream and group and self.observation(platform, group):
+            self.observation_streams.pop(stream, None)
+            self.observation_streams[stream] = (platform, user, group)
+            while len(self.observation_streams) > self.config.scope.max_tracked_streams:
+                expired = next(iter(self.observation_streams))
+                self.observation_streams.pop(expired)
+                await self.frequency.release(self.ctx, expired)
+            await self.silence_observation(stream, platform, user, group)
         if message.get("is_bot") or message.get("is_self"):
             return {"action": "continue"}
         bot = await self.call_optional("zeyr.mai-circle.is_bot", platform=platform, user_id=user)

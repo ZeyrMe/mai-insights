@@ -13,6 +13,48 @@ def plugin(tmp_path):
     return instance
 
 
+async def test_standalone_observation_silences_first_message_and_restores_baseline(plugin):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from test_mai_insights.config_models import ObserveGroupSource
+
+    plugin.config.observe_groups = [ObserveGroupSource(group="g")]
+    value = 1.3
+    writes = []
+
+    async def set_adjust(stream, desired):
+        nonlocal value
+        assert stream == "s"
+        value = desired
+        writes.append(desired)
+        return {"success": True}
+
+    plugin._set_context(
+        SimpleNamespace(
+            api=SimpleNamespace(get=AsyncMock(return_value=None)),
+            frequency=SimpleNamespace(
+                get_adjust=AsyncMock(side_effect=lambda _: {"success": True, "value": value}),
+                set_adjust=set_adjust,
+            ),
+        )
+    )
+    await plugin.observe_message(
+        message={
+            "platform": "qq",
+            "session_id": "s",
+            "is_bot": True,
+            "message_info": {"group_info": {"group_id": "g"}, "user_info": {"user_id": "u"}},
+        }
+    )
+    assert writes == [0.0]
+    await plugin.sync_observation_frequency()
+    assert writes == [0.0]
+    plugin.config.observe_groups = []
+    await plugin.on_config_update("self", {}, "")
+    assert writes == [0.0, 1.3]
+
+
 @pytest.mark.asyncio
 async def test_collects_sliding_window_with_mirror_failover_and_etag(plugin, monkeypatch):
     xml = """<rss><channel>
