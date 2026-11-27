@@ -52,5 +52,13 @@
     ]
   },
   "changelog": "CHANGELOG.md",
-  "plugin_type": "data"
+  "plugin_type": "data",
+  "display": {
+    "icon": {
+      "type": "local",
+      "value": "assets/icon.png",
+      "fallback": "newspaper",
+      "background": "#FCF8EE"
+    }
+  }
 }
