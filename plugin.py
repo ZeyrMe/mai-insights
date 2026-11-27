@@ -1299,6 +1299,105 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             return {"action": "abort", "custom_result": {"reason": "observation_only"}}
         return {"action": "continue"}
 
+    @API("panel_snapshot", public=True, version="1")
+    async def api_panel_snapshot(self, limit: int = 30, **kwargs):
+        if not self.store:
+            return result({"ready": False, "enabled": bool(self.config.enabled)})
+        try:
+            capped = max(1, min(int(limit), 100))
+        except (TypeError, ValueError):
+            capped = 30
+        today_rows = self.today_items()
+        shared_map = self.store.data.get("shared", {})
+        health_rows = []
+        for src, info in self.health.items():
+            if isinstance(info, dict):
+                ok = bool(info.get("ok"))
+                raw_err = str(info.get("error") or "")
+                label = "正常" if ok else _HEALTH_LABELS.get(raw_err, raw_err or "拉取失败")
+                health_rows.append({"source": src, "ok": ok, "label": label})
+            else:
+                raw = str(info)
+                health_rows.append({"source": src, "ok": raw == "ok", "label": _HEALTH_LABELS.get(raw, raw)})
+        items_out = []
+        for row in reversed(today_rows):
+            item_id = row["id"]
+            shared_targets = [key.rsplit(":", 1)[0] for key in shared_map if key.endswith(f":{item_id}")]
+            items_out.append(
+                {
+                    "id": item_id,
+                    "source": row.get("source", ""),
+                    "title": str(row.get("title") or "")[:300],
+                    "summary": str(row.get("summary") or "")[:1200],
+                    "insight": str(row.get("insight") or "")[:1200],
+                    "url": str(row.get("url") or "")[:500],
+                    "published_at": str(row.get("published_at") or ""),
+                    "prepared": bool(row.get("prepared")),
+                    "digested": bool(row.get("digested")),
+                    "tags": list(row.get("tags") or [])[:10],
+                    "shared_targets": shared_targets[:10],
+                    "shared_link": row.get("shared_link"),
+                }
+            )
+            if len(items_out) >= capped:
+                break
+        today_key = self.calendar_date().isoformat()
+        digests = [
+            {
+                "overview": str(d.get("overview") or "")[:2000],
+                "at": str(d.get("at") or ""),
+                "item_count": len(d.get("item_ids") or []),
+            }
+            for d in self.store.data.get("digests", [])
+            if d.get("calendar_date") == today_key or str(d.get("at") or "").startswith(today_key)
+        ][-10:]
+        summaries = [
+            {"key": k, "receipt": str(v)[:300]}
+            for k, v in list(self.store.data.get("summaries", {}).items())[-10:]
+        ]
+        pending_count = sum(not row.get("digested") for row in today_rows)
+        prepared_count = sum(bool(row.get("prepared")) for row in today_rows)
+        shared_count = sum(
+            1 for row in today_rows if any(key.endswith(f":{row['id']}") for key in shared_map)
+        )
+        return result(
+            {
+                "ready": True,
+                "enabled": bool(self.config.enabled),
+                "logical_date": today_key,
+                "health": health_rows,
+                "jobs": {name: (not task.done()) for name, task in self.jobs.items()},
+                "counts": {
+                    "feeds": len(self.config.feeds),
+                    "observe_groups": len(self.config.observe_groups),
+                    "targets": len(self.config.targets),
+                    "pending": pending_count,
+                    "prepared": prepared_count,
+                    "shared": shared_count,
+                    "total_today": len(today_rows),
+                },
+                "items": items_out,
+                "digests": digests,
+                "summaries": summaries,
+                "cooldown_count": len(self.store.data.get("cooldowns", {})),
+            }
+        )
+
+    @API("panel_action", public=True, version="1")
+    async def api_panel_action(self, action: str, payload: dict | None = None, **kwargs):
+        if not self.store:
+            return result(error="见闻存储尚未就绪")
+        if action in ("collect_now", "digest_now"):
+            running = action in self.jobs and not self.jobs[action].done()
+            if not running:
+                self.jobs[action] = asyncio.create_task(self.console_job(action))
+            return result({"started": not running, "running": True})
+        if action == "clear_cooldowns":
+            self.store.data["cooldowns"] = {}
+            self.store.save()
+            return result({"cleared": True})
+        return result(error=f"未知操作: {action}")
+
 
 def create_plugin():
     return Plugin()
