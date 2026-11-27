@@ -32,8 +32,8 @@ class Feed(PluginConfigBase):
         default_factory=list,
         description="同一订阅源的备用镜像链接，主地址失败或返回验证页时按顺序切换。",
         json_schema_extra={
-            "label": "等价订阅镜像",
-            "placeholder": "选填同一个订阅的备用镜像 URL，例如 https://mirror.example.com/rss.xml",
+            "label": "备用镜像地址",
+            "placeholder": "选填同一订阅源的备用地址，例如 https://mirror.example.com/rss.xml",
         },
     )
     access_key: str = Field(
@@ -68,10 +68,10 @@ class Feed(PluginConfigBase):
     )
     rsshub_route: str = Field(
         default="",
-        description="可选：高级设置多实例模板的相对路径（直接填完整订阅链接可留空）。",
+        description="仅配合高级设置里的「镜像根地址列表」使用时填写；直接填完整订阅链接请留空。",
         json_schema_extra={
-            "label": "兼容相对路径",
-            "placeholder": "仅用下方镜像根地址模板时才填，例如 /bilibili/user/video/123；一般留空",
+            "label": "旧版相对路径",
+            "placeholder": "仅配合高级设置里的「镜像根地址列表」时填写，例如 /bilibili/user/video/123；一般留空",
         },
     )
     tags: list[str] = Field(
@@ -225,7 +225,7 @@ class Config(PluginConfigBase):
         description="向前回溯多少小时内发布的内容视为新鲜见闻。",
         json_schema_extra={
             "label": "内容新鲜度",
-            "hint": "单位：小时（默认 24 小时）。采用连续滑动窗口，跨过凌晨零点也不会把刚抓到的新闻清零。",
+            "hint": "单位：小时（默认 24 小时）。按最近时间连续统计，跨过零点仍会保留刚收录的内容。",
         },
     )
     retention_hours: int = Field(
@@ -287,11 +287,11 @@ class Config(PluginConfigBase):
     )
     rsshub_base_urls: list[str] = Field(
         default_factory=list,
-        description="兼容旧配置的镜像服务根地址列表；新订阅建议直接在上方单条订阅的「等价订阅镜像」填写完整备选链接。",
+        description="兼容旧配置的镜像服务根地址列表；新订阅建议直接在上方单条订阅的「备用镜像地址」填写完整备选链接。",
         json_schema_extra={
             "label": "镜像根地址列表",
             "placeholder": "填写服务根地址（不含末尾斜杠），如 https://rsshub.example.com",
-            "hint": "仅在使用上方「兼容相对路径」时拼接并按顺序切换；一般直接在订阅源填完整链接和等价镜像即可。",
+            "hint": "仅在使用上方「旧版相对路径」时拼接并按顺序切换；一般直接在订阅源填完整链接和备用镜像即可。",
         },
     )
     digest_interval_minutes: float = Field(
