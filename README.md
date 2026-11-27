@@ -2,7 +2,7 @@
 
 订阅 RSS / Atom 内容与 QQ 观察群话题，后台自动分批整理，支持空闲时主动分享到活跃群聊，以及定时或 /总结 命令输出客观聊天总结。观察群严格静音只采不发，支持群聊/私聊目标、白名单与 WebUI 管理。
 
-![Version](https://img.shields.io/badge/version-0.2.0-brightgreen)
+![Version](https://img.shields.io/badge/version-0.3.0-brightgreen)
 ![MaiBot](https://img.shields.io/badge/MaiBot-1.4.8%2B-2f81f7)
 ![SDK](https://img.shields.io/badge/SDK-2.23.0-0e8a16)
 ![Python](https://img.shields.io/badge/Python-3.12%2B-3776ab)
@@ -11,7 +11,7 @@
 
 | 项目 | 说明 |
 |---|---|
-| 当前版本 | `0.2.0` |
+| 当前版本 | `0.3.0` |
 | 兼容范围 | MaiBot `1.4.8+` / SDK `2.23.0` |
 | 额外依赖 | `feedparser`、`httpx` |
 | 问题反馈 | [GitHub Issues](https://github.com/ZeyrMe/mai-insights/issues) |

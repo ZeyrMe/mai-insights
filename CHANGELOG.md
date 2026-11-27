@@ -2,7 +2,7 @@
 
 本日志遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范。
 
-## [Unreleased]
+## [0.3.0] - 2026-11-27
 
 ### 新增
 - **条件轮询与镜像切换**：新增独立 `collect_interval_minutes`（默认 20 分钟）、HTTP `ETag / Last-Modified` 缓存跳过、常用浏览器请求标识、`access_key` / 自定义头，以及全局「网络与代理」配置；优先读取订阅源自带全文。
