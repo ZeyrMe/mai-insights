@@ -818,7 +818,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             if group_id
             else self.ctx.chat.get_stream_by_user_id(user_id, platform=platform)
         )
-        if not isinstance(response, dict) or not response.get("success"):
+        if not isinstance(response, dict) or response.get("success") is False:
             return ""
         stream = response.get("stream") or response
         return str(stream.get("stream_id") or stream.get("session_id") or "")
@@ -1140,9 +1140,12 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                 filter_command=True,
                 include_binary_data=False,
             )
-        if not isinstance(response, dict) or not response.get("success"):
+        if isinstance(response, list):
+            rows = response
+        elif isinstance(response, dict) and response.get("success"):
+            rows = response.get("messages") or []
+        else:
             raise ValueError("读取群消息失败")
-        rows = response.get("messages") or []
         material = []
         for row in rows:
             if not isinstance(row, dict):

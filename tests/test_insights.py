@@ -235,8 +235,17 @@ def summary_context(plugin, *, messages=None):
 
 
 @pytest.mark.asyncio
-async def test_group_summary_reads_host_messages_in_ordinary_group(plugin):
+@pytest.mark.parametrize("unwrapped", [False, True])
+async def test_group_summary_reads_host_messages_in_ordinary_group(plugin, unwrapped):
     message = summary_context(plugin)
+    if unwrapped:
+        from maibot_sdk.context import PluginContext
+
+        for capability, method in (
+            ("chat.get_stream_by_group_id", plugin.ctx.chat.get_stream_by_group_id),
+            ("message.get_by_time_in_chat", plugin.ctx.message.get_by_time_in_chat),
+        ):
+            method.return_value = PluginContext._normalize_capability_result(capability, method.return_value)
     response = await plugin.summarize_command(
         message=message, matched_groups={"scope": "群内"}, stream_id="destination"
     )
