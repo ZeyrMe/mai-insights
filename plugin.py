@@ -17,7 +17,7 @@ from maibot_sdk.config_widgets import ConfigWidget, ConfigWidgetState
 from maibot_sdk.types import HookOrder
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from .config_models import Config
+from .config_models import Config, Feed, ObserveGroupSource, TargetRule
 from .ecosystem import ChatIdentity, EcosystemMixin, anchor
 from .frequency_lease import FrequencyLease, peer_state, yield_peer
 from .network import origin, read_endpoint, verification_page
@@ -95,8 +95,97 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         self.frequency = FrequencyLease()
         self.observation_streams = {}
 
+    def effective_feeds(self):
+        if not self.store:
+            return list(self.config.feeds)
+        overrides = self.store.data.get("feed_overrides") or {}
+        rows = []
+        seen_keys = set()
+        for feed in self.config.feeds:
+            source_key = self.feed_endpoints(feed)[0] or feed.url
+            ov = overrides.get(source_key) if isinstance(overrides, dict) else None
+            if isinstance(ov, dict):
+                data = feed.model_dump()
+                if "enabled" in ov:
+                    data["enabled"] = bool(ov["enabled"])
+                if isinstance(ov.get("tags"), list) and ov["tags"]:
+                    data["tags"] = [str(t).strip() for t in ov["tags"] if str(t).strip()] or ["default"]
+                rows.append(Feed.model_validate(data))
+            else:
+                rows.append(feed)
+            if source_key:
+                seen_keys.add(source_key)
+        for item in self.store.data.get("runtime_feeds") or []:
+            with contextlib.suppress(Exception):
+                feed = Feed.model_validate(item)
+                source_key = self.feed_endpoints(feed)[0] or feed.url
+                if source_key and source_key in seen_keys:
+                    rows = [r for r in rows if (self.feed_endpoints(r)[0] or r.url) != source_key]
+                rows.append(feed)
+        return rows
+
+    def serialize_feeds(self):
+        runtime_keys = set()
+        if self.store:
+            for item in self.store.data.get("runtime_feeds") or []:
+                with contextlib.suppress(Exception):
+                    feed = Feed.model_validate(item)
+                    runtime_keys.add(self.feed_endpoints(feed)[0] or feed.url)
+        out = []
+        for feed in self.effective_feeds():
+            source_key = self.feed_endpoints(feed)[0] or feed.url
+            out.append(
+                {
+                    "id": feed.id,
+                    "source_key": source_key,
+                    "url": feed.url,
+                    "rsshub_route": feed.rsshub_route,
+                    "tags": list(feed.tags),
+                    "enabled": bool(feed.enabled),
+                    "source": "runtime" if source_key in runtime_keys else "config",
+                }
+            )
+        return out
+
+    def effective_observe_groups(self):
+        if not self.store:
+            return list(self.config.observe_groups)
+        removed = set(self.store.data.get("removed_observe_groups") or [])
+        by_key = {}
+        for row in self.config.observe_groups:
+            p, _, g = anchor(row.group)
+            key = f"{p}:{g}"
+            if key not in removed:
+                by_key[key] = row
+        for item in self.store.data.get("runtime_observe_groups") or []:
+            with contextlib.suppress(Exception):
+                row = ObserveGroupSource.model_validate(item)
+                p, _, g = anchor(row.group)
+                by_key[f"{p}:{g}"] = row
+        return list(by_key.values())
+
+    def effective_targets(self):
+        if not self.store:
+            return list(self.config.targets)
+        removed = set(self.store.data.get("removed_targets") or [])
+        by_key = {}
+        for row in self.config.targets:
+            p, k, v = anchor(row.chat)
+            key = f"{p}:{k}:{v}"
+            if key not in removed:
+                by_key[key] = row
+        for item in self.store.data.get("runtime_targets") or []:
+            with contextlib.suppress(Exception):
+                row = TargetRule.model_validate(item)
+                p, k, v = anchor(row.chat)
+                by_key[f"{p}:{k}:{v}"] = row
+        return list(by_key.values())
+
     def console_text(self):
         rows = self.today_items() if self.store else []
+        feeds = self.effective_feeds()
+        observe_groups = self.effective_observe_groups()
+        targets = self.effective_targets()
         if self.health:
             health_parts = []
             for src, info in self.health.items():
@@ -120,7 +209,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         pending = sum(not row.get("digested") for row in rows)
         return (
             f"订阅源健康：{health_line}\n"
-            f"路由配置：{len(self.config.feeds)} 个 RSS 源 · {len(self.config.observe_groups)} 个观察群 · {len(self.config.targets)} 个接收目标\n"
+            f"路由配置：{len(feeds)} 个 RSS 源 · {len(observe_groups)} 个观察群 · {len(targets)} 个接收目标\n"
             f"今日材料池：待整理 {pending} 条，已精选 {len(prepared)} 条"
             + (f"（{'；'.join(prepared)}）" if prepared else "")
         )
@@ -193,7 +282,9 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         ]
 
     def observation(self, platform, group):
-        if any(anchor(row.group) == (platform, "group", group) for row in self.config.observe_groups):
+        if self.store and f"{platform}:{group}" in (self.store.data.get("removed_observe_groups") or []):
+            return False
+        if any(anchor(row.group) == (platform, "group", group) for row in self.effective_observe_groups()):
             return True
         return f"{platform}:{group}" in self.config.passive_observation_groups or (
             platform == "qq" and group in self.config.passive_observation_groups
@@ -384,7 +475,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                     async with limit:
                         await self.collect_feed(client, feed, generation)
 
-                await asyncio.gather(*(one(feed) for feed in self.config.feeds if feed.enabled))
+                await asyncio.gather(*(one(feed) for feed in self.effective_feeds() if feed.enabled))
             self.prune()
             await self.store.flush()
         return self.today_items()
@@ -524,7 +615,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                     dirty = True
 
         feeds = set()
-        for feed in self.config.feeds:
+        for feed in self.effective_feeds():
             source, urls = self.feed_endpoints(feed)
             feeds.update(self.validator_key(feed, source, url) for url in urls)
         validators = self.store.data.setdefault("feed_validators", {})
@@ -563,13 +654,14 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             return next(
                 (
                     row.tags
-                    for row in self.config.observe_groups
+                    for row in self.effective_observe_groups()
                     if anchor(row.group) == (platform, "group", group)
                 ),
                 ["default"],
             )
         return next(
-            (feed.tags for feed in self.config.feeds if source == self.feed_endpoints(feed)[0]), ["default"]
+            (feed.tags for feed in self.effective_feeds() if source == self.feed_endpoints(feed)[0]),
+            ["default"],
         )
 
     def split_material(self, rows):
@@ -844,7 +936,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                 return False
         if chat[1] == "group" and item.get("url") and self.is_group_replay(item, chat[0], chat[2]):
             return False
-        rules = [rule for rule in self.config.targets if anchor(rule.chat) == chat]
+        rules = [rule for rule in self.effective_targets() if anchor(rule.chat) == chat]
         if rules:
             if any(source in rule.exclude_sources for rule in rules):
                 return False
@@ -871,7 +963,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         if not self.config.enabled or not self.config.share_enabled:
             return False
         async with self.lock:
-            for target in self.config.targets:
+            for target in self.effective_targets():
                 if target.mode == "digest":
                     continue
                 platform, kind, value = anchor(target.chat)
@@ -1224,7 +1316,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         now = self.logical_now()
         if now.hour not in self.config.summary_hours:
             return
-        for target in self.config.targets:
+        for target in self.effective_targets():
             if target.mode == "insight":
                 continue
             platform, kind, value = anchor(target.chat)
@@ -1363,21 +1455,32 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         shared_count = sum(
             1 for row in today_rows if any(key.endswith(f":{row['id']}") for key in shared_map)
         )
+        feeds_out = self.serialize_feeds()
+        observe_groups = self.effective_observe_groups()
+        targets = self.effective_targets()
+        removed_obs = set(self.store.data.get("removed_observe_groups") or [])
+        passive_obs = [
+            raw
+            for raw in self.config.passive_observation_groups
+            if (f"{raw}" if ":" in raw else f"qq:{raw}") not in removed_obs
+        ]
         return result(
             {
                 "ready": True,
                 "enabled": bool(self.config.enabled),
                 "logical_date": today_key,
                 "scope_summary": self.config.scope.model_dump(),
-                "observe_groups": [row.model_dump() for row in self.config.observe_groups],
-                "passive_observation_groups": list(self.config.passive_observation_groups),
-                "targets": [row.model_dump() for row in self.config.targets],
+                "scope_overrides": self.effective_scope_overrides(),
+                "feeds": feeds_out,
+                "observe_groups": [row.model_dump() for row in observe_groups],
+                "passive_observation_groups": passive_obs,
+                "targets": [row.model_dump() for row in targets],
                 "health": health_rows,
                 "jobs": {name: (not task.done()) for name, task in self.jobs.items()},
                 "counts": {
-                    "feeds": len(self.config.feeds),
-                    "observe_groups": len(self.config.observe_groups),
-                    "targets": len(self.config.targets),
+                    "feeds": len(feeds_out),
+                    "observe_groups": len(observe_groups),
+                    "targets": len(targets),
                     "pending": pending_count,
                     "prepared": prepared_count,
                     "shared": shared_count,
@@ -1394,16 +1497,169 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
     async def api_panel_action(self, action: str, payload: dict | None = None, **kwargs):
         if not self.store:
             return result(error="见闻存储尚未就绪")
-        if action in ("collect_now", "digest_now"):
-            running = action in self.jobs and not self.jobs[action].done()
-            if not running:
-                self.jobs[action] = asyncio.create_task(self.console_job(action))
-            return result({"started": not running, "running": True})
-        if action == "clear_cooldowns":
-            self.store.data["cooldowns"] = {}
-            self.store.save()
-            return result({"cleared": True})
-        return result(error=f"未知操作: {action}")
+        data = dict(payload or {})
+        try:
+            if action in ("collect_now", "digest_now"):
+                running = action in self.jobs and not self.jobs[action].done()
+                if not running:
+                    self.jobs[action] = asyncio.create_task(self.console_job(action))
+                return result({"started": not running, "running": True})
+            if action == "clear_cooldowns":
+                self.store.data["cooldowns"] = {}
+                self.store.save()
+                return result({"cleared": True})
+            if action == "upsert_feed":
+                url = str(data.get("url") or "").strip()
+                feed_id = str(data.get("id") or "").strip()[:80]
+                source_key = str(data.get("source_key") or "").strip()
+                raw_tags = data.get("tags")
+                if isinstance(raw_tags, str):
+                    tags = [t.strip() for t in raw_tags.split(",") if t.strip()]
+                elif isinstance(raw_tags, list):
+                    tags = [str(t).strip() for t in raw_tags if str(t).strip()]
+                else:
+                    tags = ["default"]
+                tags = tags or ["default"]
+                enabled = bool(data.get("enabled", True))
+                config_match = next(
+                    (
+                        f
+                        for f in self.config.feeds
+                        if (source_key and (self.feed_endpoints(f)[0] or f.url) == source_key)
+                        or (url and f.url == url)
+                    ),
+                    None,
+                )
+                runtime_list = list(self.store.data.get("runtime_feeds") or [])
+                runtime_idx = next(
+                    (
+                        i
+                        for i, row in enumerate(runtime_list)
+                        if (
+                            source_key
+                            and (
+                                self.feed_endpoints(Feed.model_validate(row))[0] or str(row.get("url") or "")
+                            )
+                            == source_key
+                        )
+                        or (url and row.get("url") == url)
+                    ),
+                    None,
+                )
+                if config_match and runtime_idx is None:
+                    cfg_key = self.feed_endpoints(config_match)[0] or config_match.url
+                    overrides = self.store.data.setdefault("feed_overrides", {})
+                    overrides[cfg_key] = {"enabled": enabled, "tags": tags}
+                    self.store.save()
+                    return result({"saved": True, "source_key": cfg_key})
+                if not url:
+                    raise ValueError("订阅链接不能为空")
+                parsed = urlsplit(url)
+                if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                    raise ValueError("订阅链接须为 http 或 https 完整地址")
+                feed = Feed(id=feed_id, url=url, tags=tags, enabled=enabled)
+                entry = feed.model_dump()
+                if runtime_idx is not None:
+                    runtime_list[runtime_idx] = entry
+                else:
+                    runtime_list.append(entry)
+                self.store.data["runtime_feeds"] = runtime_list
+                self.store.save()
+                return result({"saved": True, "source_key": self.feed_endpoints(feed)[0] or feed.url})
+            if action == "delete_feed":
+                target = str(data.get("source_key") or data.get("url") or data.get("id") or "").strip()
+                if not target:
+                    raise ValueError("需要指定订阅源")
+                runtime_list = list(self.store.data.get("runtime_feeds") or [])
+                kept = [
+                    row
+                    for row in runtime_list
+                    if (self.feed_endpoints(Feed.model_validate(row))[0] or str(row.get("url") or ""))
+                    != target
+                    and str(row.get("url") or "") != target
+                    and str(row.get("id") or "") != target
+                ]
+                if len(kept) != len(runtime_list):
+                    self.store.data["runtime_feeds"] = kept
+                    self.store.save()
+                    return result({"deleted": True})
+                config_match = next(
+                    (
+                        f
+                        for f in self.config.feeds
+                        if (self.feed_endpoints(f)[0] or f.url) == target or f.url == target or f.id == target
+                    ),
+                    None,
+                )
+                if config_match:
+                    cfg_key = self.feed_endpoints(config_match)[0] or config_match.url
+                    self.store.data.setdefault("feed_overrides", {})[cfg_key] = {"enabled": False}
+                    self.store.save()
+                    return result({"disabled": True, "source_key": cfg_key})
+                raise ValueError("订阅源不存在")
+            if action == "set_group_scope":
+                platform = str(data.get("platform") or "qq").strip() or "qq"
+                group_id = str(data.get("group_id") or "").strip()
+                rule = str(data.get("rule") or "inherit").strip()
+                overrides = self.set_group_scope_override(platform, group_id, rule)
+                self.store.save()
+                return result({"scope_overrides": overrides})
+            if action == "set_group_role":
+                platform = str(data.get("platform") or "qq").strip() or "qq"
+                group_id = str(data.get("group_id") or "").strip()
+                if not group_id:
+                    raise ValueError("需要指定群号")
+                key_pg = f"{platform}:{group_id}"
+                key_full = f"{platform}:group:{group_id}"
+                raw_tags = data.get("tags")
+                tags = (
+                    [str(t).strip() for t in raw_tags if str(t).strip()]
+                    if isinstance(raw_tags, list)
+                    else ["default"]
+                ) or ["default"]
+                if "scope_rule" in data and data["scope_rule"] is not None:
+                    self.set_group_scope_override(platform, group_id, str(data["scope_rule"]))
+                if "observe" in data and data["observe"] is not None:
+                    observe = bool(data["observe"])
+                    removed_obs = set(self.store.data.get("removed_observe_groups") or [])
+                    rt_obs = [
+                        row
+                        for row in (self.store.data.get("runtime_observe_groups") or [])
+                        if anchor(row.get("group", "")) != (platform, "group", group_id)
+                    ]
+                    if observe:
+                        removed_obs.discard(key_pg)
+                        rt_obs.append(ObserveGroupSource(group=key_full, tags=tags).model_dump())
+                    else:
+                        removed_obs.add(key_pg)
+                    self.store.data["removed_observe_groups"] = sorted(removed_obs)
+                    self.store.data["runtime_observe_groups"] = rt_obs
+                if "share_target" in data and data["share_target"] is not None:
+                    share = bool(data["share_target"])
+                    removed_tgt = set(self.store.data.get("removed_targets") or [])
+                    rt_tgt = [
+                        row
+                        for row in (self.store.data.get("runtime_targets") or [])
+                        if anchor(row.get("chat", "")) != (platform, "group", group_id)
+                    ]
+                    if share:
+                        removed_tgt.discard(key_full)
+                        rt_tgt.append(
+                            TargetRule(
+                                chat=key_full, subscribe=["*"] if not data.get("tags") else tags
+                            ).model_dump()
+                        )
+                    else:
+                        if any(anchor(r.chat) == (platform, "group", group_id) for r in self.config.targets):
+                            removed_tgt.add(key_full)
+                    self.store.data["removed_targets"] = sorted(removed_tgt)
+                    self.store.data["runtime_targets"] = rt_tgt
+                self.store.save()
+                await self.sync_observation_frequency()
+                return result({"saved": True})
+            return result(error=f"未知操作: {action}")
+        except (TypeError, ValueError) as exc:
+            return result(error=str(exc))
 
 
 def create_plugin():
