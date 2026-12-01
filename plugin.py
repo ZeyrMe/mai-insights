@@ -1365,6 +1365,10 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                 "ready": True,
                 "enabled": bool(self.config.enabled),
                 "logical_date": today_key,
+                "scope_summary": self.config.scope.model_dump(),
+                "observe_groups": [row.model_dump() for row in self.config.observe_groups],
+                "passive_observation_groups": list(self.config.passive_observation_groups),
+                "targets": [row.model_dump() for row in self.config.targets],
                 "health": health_rows,
                 "jobs": {name: (not task.done()) for name, task in self.jobs.items()},
                 "counts": {
