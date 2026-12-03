@@ -13,9 +13,13 @@ def _inline_md(raw_text: str) -> str:
         return f"\x00C{len(code_stash) - 1}\x00"
 
     text = re.sub(r"`([^`\n]+)`", _stash, escaped)
+    text = re.sub(r"!\[([^\]]*)\]\((https?://[^)\s]+)\)", r"<span class='link-txt'>[图片: \1]</span>", text)
+    text = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r"<span class='link-txt'>\1</span>", text)
+    text = re.sub(r"~~([^~\n]+)~~", r"<del>\1</del>", text)
     text = re.sub(r"\*\*([^*\n]+)\*\*", r"<strong>\1</strong>", text)
     text = re.sub(r"__([^_\n]+)__", r"<strong>\1</strong>", text)
-    text = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r"<span class='link-txt'>\1</span>", text)
+    text = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<em>\1</em>", text)
+    text = re.sub(r"(?<!\w)_([^_\n]+)_(?!\w)", r"<em>\1</em>", text)
     text = text.replace("**", "")
     for idx, snippet in enumerate(code_stash):
         text = text.replace(f"\x00C{idx}\x00", snippet)
