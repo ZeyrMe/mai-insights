@@ -505,7 +505,7 @@ class Config(PluginConfigBase):
     generation_timeout_seconds: int = Field(
         default=45,
         ge=5,
-        le=120,
+        le=300,
         description="生成超时秒数",
         json_schema_extra={"label": "生成超时秒数", "hidden": True},
     )
