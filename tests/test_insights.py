@@ -314,3 +314,132 @@ async def test_share_records_delivery_without_sdk_success_field(plugin):
     plugin.store.data["activity"] = {"qq:group:target": plugin.logical_now().isoformat()}
     assert await plugin.send_item({"id": "item", "insight": "材料"}, "s", "qq:target")
     assert plugin.store.data["shared"]["qq:target:item"] == "receipt"
+
+
+@pytest.mark.asyncio
+async def test_cross_source_dedupe_and_summary_enrichment_threshold(plugin):
+    from unittest.mock import AsyncMock
+
+    from test_mai_insights.config_models import Feed
+
+    plugin.config.feeds = [
+        Feed(id="chan1", url="https://a.example/rss", tags=["news"]),
+        Feed(id="chan2", url="https://b.example/rss", tags=["news"]),
+    ]
+    now = plugin.logical_now()
+    first = plugin.add_item(
+        title="【快讯】OpenAI 发布全新开源小模型支持本地部署",
+        summary="短摘要",
+        url="https://example.test/post/1?utm_source=tg",
+        published_at=now,
+        source="chan1",
+    )
+    second = plugin.add_item(
+        title="OpenAI 发布全新开源小模型支持本地部署与端侧推理",
+        summary="更详细的补充内容" * 5,
+        url="https://other.test/mirror",
+        published_at=now,
+        source="chan2",
+    )
+    assert second["id"] == first["id"]
+    assert len(plugin.today_items()) == 1
+    assert "chan2" in first["also_from"]
+    assert "更详细的补充内容" in first["summary"]
+
+    # Rich summary (>= 150 chars) skips deep-extract/search enrichment
+    plugin.config.enrich_with_deep_extract = True
+    plugin.config.enrich_with_search = True
+    plugin.call_optional = AsyncMock(return_value=None)
+    plugin.add_item(
+        title="已有完整正文的博客文章不需要再抓原文",
+        summary="完整内容" * 45,
+        url="https://blog.test/full",
+        published_at=now,
+        source="chan1",
+    )
+    plugin.generate = AsyncMock(return_value='{"overview": "总览", "insights": []}')
+    await plugin.prepare(force=True)
+    enriched_urls = [
+        call.kwargs.get("url")
+        for call in plugin.call_optional.await_args_list
+        if call.args[0] in {"zeyr.deep-extract.extract", "zeyr.better-search.fetch"}
+    ]
+    assert "https://blog.test/full" not in enriched_urls
+    assert first["url"] in enriched_urls
+
+
+@pytest.mark.asyncio
+async def test_digest_card_renderer_and_historyless_delivery(plugin):
+    import json
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from test_mai_insights.renderer import render_digest_card
+
+    manifest = json.loads(
+        (Path(__file__).resolve().parents[1] / "_manifest.json").read_text(encoding="utf-8")
+    )
+    assert "render.html2png" in manifest["capabilities"]
+    assert "send.image" in manifest["capabilities"]
+
+    html_doc = render_digest_card(
+        title="晚报",
+        badge="18:00",
+        date_label="2026-12-03 18:00",
+        overview="今天聚焦 **端侧小模型** 与开发者工具更新。",
+        sections=[
+            {
+                "title": "快讯热点",
+                "icon": "flame",
+                "items": [
+                    {
+                        "title": "端侧小模型实测跑进 4GB 内存",
+                        "body": "多方测试显示延迟下降 40%。",
+                        "source": "综合 Newlearner · AI_Copilot",
+                    }
+                ],
+            }
+        ],
+    )
+    assert "<html lang='zh-CN'>" in html_doc
+    assert "<strong>端侧小模型</strong>" in html_doc
+    assert "border-left:3px solid" not in html_doc
+    assert "item-src" not in html_doc
+    assert "综合 Newlearner" not in html_doc
+
+    html2png = AsyncMock(return_value={"image_base64": "ZmFrZS1wbmc="})
+    send_img = AsyncMock(return_value={"sent": True, "message_id": "img-1"})
+    send_txt = AsyncMock(return_value={"sent": True, "message_id": "txt-1"})
+    plugin._set_context(
+        SimpleNamespace(
+            render=SimpleNamespace(html2png=html2png),
+            send=SimpleNamespace(image=send_img, text=send_txt),
+        )
+    )
+    await plugin.send_card_or_text(
+        "stream-1",
+        title="晚报",
+        badge="18:00",
+        sections=[{"title": "快讯热点", "icon": "flame", "items": [{"title": "测试", "body": "内容"}]}],
+        fallback_text="文本回退",
+    )
+    assert html2png.await_args.kwargs["full_page"] is True
+    assert html2png.await_args.kwargs["allow_network"] is False
+    send_img.assert_awaited_once_with(
+        "ZmFrZS1wbmc=", "stream-1", return_details=True, sync_to_maisaka_history=False
+    )
+    send_txt.assert_not_awaited()
+
+    # Falls back cleanly to plain text (without raw ** markers) if render fails
+    html2png.side_effect = RuntimeError("render unavailable")
+    await plugin.send_card_or_text(
+        "stream-1",
+        title="晚报",
+        badge="18:00",
+        sections=[{"title": "快讯热点", "icon": "flame", "items": [{"title": "测试", "body": "内容"}]}],
+        fallback_text="**加粗**文本",
+    )
+    send_txt.assert_awaited_once_with(
+        "加粗文本", "stream-1", return_details=True, sync_to_maisaka_history=False
+    )

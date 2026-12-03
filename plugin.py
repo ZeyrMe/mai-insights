@@ -21,11 +21,41 @@ from .config_models import Config, Feed, ObserveGroupSource, TargetRule
 from .ecosystem import ChatIdentity, EcosystemMixin, anchor
 from .frequency_lease import FrequencyLease, peer_state, yield_peer
 from .network import origin, read_endpoint, verification_page
+from .renderer import parse_summary_items, render_digest_card
 from .runtime import StateFile, identity, render, result, send_receipt, send_succeeded, service_send
+
+_TITLE_PREFIX_RE = re.compile(r"^(?:【[^】]{1,24}】|\[[^\]]{1,24}\])\s*")
+_TAG_SECTIONS = {
+    "news": ("快讯热点", "flame"),
+    "tech": ("技术与周刊", "cpu"),
+    "life": ("博客与随笔", "coffee"),
+    "gossip": ("群聊话题", "message_circle"),
+}
+_CATEGORY_ORDER = ("news", "tech", "life", "gossip")
+
+
+def _title_similarity(a: str, b: str) -> float:
+    if len(a) < 12 or len(b) < 12:
+        return 1.0 if a == b else 0.0
+    grams_a = {a[i : i + 3] for i in range(len(a) - 2)}
+    grams_b = {b[i : i + 3] for i in range(len(b) - 2)}
+    union = grams_a | grams_b
+    return (len(grams_a & grams_b) / len(union)) if union else 0.0
 
 
 def clean(value):
     return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", str(value or "")))).strip()
+
+
+def _strip_markdown(text: str) -> str:
+    """Strip common Markdown formatting tokens while preserving readable newlines."""
+    value = str(text or "")
+    value = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r"\1", value)
+    value = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", value)
+    value = re.sub(r"__([^_\n]+)__", r"\1", value)
+    value = re.sub(r"`([^`\n]+)`", r"\1", value)
+    value = re.sub(r"(?m)^\s{0,3}#{1,6}\s+", "", value)
+    return value.replace("**", "").strip()
 
 
 def canonical_url(url):
@@ -432,11 +462,40 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         title, summary, url = clean(title), clean(summary), canonical_url(url)
         if not title:
             return None
-        normalized_title = re.sub(r"\W+", "", title).casefold()
+        cal_date = self.calendar_date(published_at).isoformat()
+        stripped_title = _TITLE_PREFIX_RE.sub("", title)
+        normalized_title = re.sub(r"\W+", "", stripped_title or title).casefold()
+        is_group_source = source.startswith("group:")
         for row in self.store.data["items"]:
-            if row["source"] == source and (
-                (url and row["url"] == url) or (not share and row.get("title_key") == normalized_title)
-            ):
+            same_source = row["source"] == source
+            same_day_feed = (
+                not is_group_source
+                and not row["source"].startswith("group:")
+                and row.get("calendar_date") == cal_date
+            )
+            if not (same_source or same_day_feed):
+                continue
+            url_hit = bool(url and row["url"] == url)
+            title_hit = not share and len(normalized_title) >= 8 and row.get("title_key") == normalized_title
+            fuzzy_hit = (
+                same_day_feed
+                and not share
+                and len(normalized_title) >= 12
+                and _title_similarity(normalized_title, row.get("title_key") or "") >= 0.78
+            )
+            exact_same_source_title = same_source and not share and row.get("title_key") == normalized_title
+            if url_hit or title_hit or fuzzy_hit or exact_same_source_title:
+                if not same_source:
+                    also = row.setdefault("also_from", [])
+                    if source not in also:
+                        also.append(source)
+                if len(summary) > len(row.get("summary") or ""):
+                    row["summary"] = summary
+                if body:
+                    clean_body = clean(body)[: self.config.enrich_body_chars]
+                    if len(clean_body) > len(row.get("body") or ""):
+                        row["body"] = clean_body
+                self.store.mark_dirty()
                 return row
         key = hashlib.sha256(
             f"{source}|{url or normalized_title}|{published_at.timestamp()}".encode()
@@ -643,7 +702,11 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
 
     async def generate(self, prompt):
         async with asyncio.timeout(self.config.generation_timeout_seconds):
-            response = await self.ctx.llm.generate(prompt, model=self.config.model_task)
+            response = await self.ctx.llm.generate(
+                prompt,
+                model=self.config.model_task,
+                rpc_timeout_ms=max(30000, int(self.config.generation_timeout_seconds * 1000)),
+            )
         if not isinstance(response, dict) or not response.get("success"):
             raise ValueError("后台模型未返回结果")
         return str(response.get("response") or response.get("text") or "").strip()
@@ -673,6 +736,11 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                     "item_id": row["id"],
                     "title": row["title"],
                     "source": "观察群" if row.get("shared_link") else row["source"],
+                    **(
+                        {"also_from": row["also_from"]}
+                        if row.get("also_from") and not row.get("shared_link")
+                        else {}
+                    ),
                     "url": row["url"],
                     "summary": row["summary"],
                     "body": row.get("body", ""),
@@ -704,8 +772,13 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             raise ValueError("中间摘要过长，保留全部原料和处理游标")
         return text
 
-    async def digest_source(self, rows):
-        maps = [await self.digest_chunk("\n".join(chunk)) for chunk in self.split_material(rows)]
+    async def digest_source(self, rows, covered=None):
+        material_rows = rows
+        chunks = self.split_material(material_rows)
+        header = (
+            f"今天已覆盖主题（如报道同一事件请跳过或合并补充）：{'；'.join(covered)}\n" if covered else ""
+        )
+        maps = [await self.digest_chunk(header + "\n".join(chunk)) for chunk in chunks]
         while len(maps) > 1:
             groups = [maps[pos : pos + 2] for pos in range(0, len(maps), 2)]
             maps = [
@@ -753,9 +826,11 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             if not rows:
                 return
             if self.config.enrich_with_search or self.config.enrich_with_deep_extract:
-                candidates = [row for row in rows if row["url"] and "body" not in row][
-                    : self.config.max_enrich_per_digest
-                ]
+                candidates = [
+                    row
+                    for row in rows
+                    if row["url"] and "body" not in row and len(row.get("summary") or "") < 150
+                ][: self.config.max_enrich_per_digest]
                 for row in candidates:
                     extra = None
                     if self.config.enrich_with_deep_extract and not row["source"].startswith("group:"):
@@ -764,13 +839,19 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                         extra = await self.call_optional("zeyr.better-search.fetch", url=row["url"])
                     if extra and extra.get("text"):
                         row["body"] = str(extra["text"])[: self.config.enrich_body_chars]
-            by_source = {}
+            by_bucket = {}
             for row in rows:
-                by_source.setdefault(row["source"], []).append(row)
+                if row["source"].startswith("group:"):
+                    bucket = row["source"]
+                else:
+                    tags = row.get("tags") or ["default"]
+                    bucket = f"tag:{tags[0]}"
+                by_bucket.setdefault(bucket, []).append(row)
+            covered = [item["title"] for item in self.today_items() if item.get("prepared")][-25:]
             outputs = []
             try:
-                for source_rows in by_source.values():
-                    outputs.append((source_rows, await self.digest_source(source_rows)))
+                for bucket_rows in by_bucket.values():
+                    outputs.append((bucket_rows, await self.digest_source(bucket_rows, covered=covered)))
             except ValueError as exc:
                 self.ctx.logger.warning("见闻整理未完成，保留原始条目等待重试：%s", exc)
                 return
@@ -1274,6 +1355,115 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         )
         return text[: self.config.summary_max_chars]
 
+    async def send_card_or_text(
+        self,
+        stream,
+        *,
+        title: str,
+        badge: str = "",
+        date_label: str = "",
+        overview: str = "",
+        sections: list[dict] | None = None,
+        fallback_text: str = "",
+        footer_note: str = "",
+        accent: str = "#2563eb",
+        head_icon: str = "newspaper",
+    ):
+        has_sections = bool(sections and any(sec.get("items") for sec in sections))
+        if (
+            self.config.render_cards
+            and has_sections
+            and hasattr(self.ctx, "render")
+            and self.ctx.render
+            and hasattr(self.ctx.send, "image")
+        ):
+            try:
+                html_doc = render_digest_card(
+                    title=title,
+                    badge=badge,
+                    date_label=date_label,
+                    overview=overview,
+                    sections=sections,
+                    footer_note=footer_note,
+                    accent=accent,
+                    head_icon=head_icon,
+                )
+                async with asyncio.timeout(20):
+                    rendered = await self.ctx.render.html2png(
+                        html_doc,
+                        viewport={"width": 680, "height": 200},
+                        device_scale_factor=2.0,
+                        full_page=True,
+                        render_timeout_ms=15000,
+                        allow_network=False,
+                    )
+                img_b64 = rendered.get("image_base64") if isinstance(rendered, dict) else ""
+                if img_b64:
+                    response = await self.ctx.send.image(
+                        img_b64, stream, return_details=True, sync_to_maisaka_history=False
+                    )
+                    if send_succeeded(response):
+                        return response
+            except Exception as exc:
+                logger = getattr(self.ctx, "logger", None)
+                if logger is not None:
+                    logger.warning("见闻卡片渲染或图片发送失败，已退回纯文本: %s", exc)
+        return await service_send(
+            self.ctx,
+            _strip_markdown(fallback_text),
+            stream,
+            return_details=True,
+            sync_to_maisaka_history=False,
+        )
+
+    async def build_digest_sections(self, rows: list[dict]) -> tuple[str, list[dict], str]:
+        buckets: dict[str, list[dict]] = {}
+        for row in rows:
+            tag = (row.get("tags") or ["default"])[0]
+            buckets.setdefault(tag, []).append(row)
+        ordered_tags = [t for t in _CATEGORY_ORDER if t in buckets] + [
+            t for t in buckets if t not in _CATEGORY_ORDER
+        ]
+        sections: list[dict] = []
+        text_parts: list[str] = []
+        for tag in ordered_tags:
+            sec_title, sec_icon = _TAG_SECTIONS.get(tag, ("今日见闻", "newspaper"))
+            cat_rows = buckets[tag]
+            material = json.dumps(
+                [
+                    {
+                        "title": r["title"],
+                        "summary": r["summary"],
+                        **({"body": str(r.get("body") or "")[:400]} if r.get("body") else {}),
+                    }
+                    for r in cat_rows[:40]
+                ],
+                ensure_ascii=False,
+            )
+            summary_txt = await self.generate(
+                render(self.config.summary_instruction, material=material[:28000])
+            )
+            summary_txt = summary_txt[: self.config.summary_max_chars].strip()
+            if not summary_txt:
+                continue
+            sections.append(
+                {
+                    "title": sec_title,
+                    "icon": sec_icon,
+                    "items": parse_summary_items(summary_txt),
+                }
+            )
+            text_parts.append(f"【{sec_title}】\n{summary_txt}")
+        overview = ""
+        digests = [
+            row
+            for row in self.store.data.get("digests", [])
+            if row.get("calendar_date") == self.calendar_date().isoformat() and row.get("overview")
+        ]
+        if digests:
+            overview = _strip_markdown(str(digests[-1]["overview"]))[:180]
+        return overview, sections, "\n\n".join(text_parts)[: self.config.summary_max_chars]
+
     @Command("summarize", pattern=r"^/总结(?:\s+(?P<scope>群内|全网|全部)(?:\s+(?P<group_id>\S+))?)?$")
     async def summarize_command(self, message=None, matched_groups=None, stream_id="", **kwargs):
         if not await self.in_scope(message, stream_id=stream_id):
@@ -1300,11 +1490,79 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         )
         try:
             generation = self.generation
-            text = await self.summary(source)
+            now = self.logical_now()
+            date_label = now.strftime("%Y-%m-%d")
+            sections: list[dict] = []
+            overview = ""
+            if scope == "群内":
+                text = await self.summary(source)
+                card_title, card_badge = "群聊今日回顾", "群内"
+                sections = [
+                    {"title": "本群讨论要点", "icon": "message_circle", "items": parse_summary_items(text)}
+                ]
+                foot_note = f"{date_label} · 本群回顾"
+            elif scope == "全网":
+                feed_rows = [
+                    r
+                    for r in self.today_items()
+                    if not r.get("shared_link") and not r["source"].startswith("group:")
+                ]
+                if feed_rows and self.config.render_cards and getattr(self.ctx, "render", None):
+                    overview, sections, text = await self.build_digest_sections(feed_rows)
+                else:
+                    text = await self.summary("feeds")
+                    sections = [
+                        {"title": "全网资讯要点", "icon": "flame", "items": parse_summary_items(text)}
+                    ]
+                card_title, card_badge = "全网见闻摘要", "全网"
+                foot_note = f"{date_label} · 全网摘要"
+            else:
+                parts: list[str] = []
+                if group and not self.observation(platform, group):
+                    try:
+                        grp_txt = await self.group_summary(
+                            stream_id, source_group=f"group:{platform}:{group}"
+                        )
+                        if grp_txt and grp_txt != "今天没有符合条件的资料。":
+                            sections.append(
+                                {
+                                    "title": "本群今日回顾",
+                                    "icon": "message_circle",
+                                    "items": parse_summary_items(grp_txt),
+                                }
+                            )
+                            parts.append(f"【本群今日回顾】\n{grp_txt}")
+                    except Exception:
+                        pass
+                feed_rows = [r for r in self.today_items() if not r.get("shared_link")]
+                if feed_rows and self.config.render_cards and getattr(self.ctx, "render", None):
+                    overview, feed_secs, feed_txt = await self.build_digest_sections(feed_rows)
+                    sections.extend(feed_secs)
+                    if feed_txt:
+                        parts.append(feed_txt)
+                    text = "\n\n".join(parts)[: self.config.summary_max_chars] or "最近没有符合条件的资料。"
+                else:
+                    all_txt = await self.summary("all")
+                    if all_txt and all_txt != "最近没有符合条件的资料。":
+                        sections.append(
+                            {"title": "今日见闻要点", "icon": "flame", "items": parse_summary_items(all_txt)}
+                        )
+                        parts.append(all_txt)
+                    text = "\n\n".join(parts)[: self.config.summary_max_chars] or "最近没有符合条件的资料。"
+                card_title, card_badge = "今日综合总结", "全部"
+                foot_note = f"{date_label} · 综合总结"
+
             if generation != self.generation or not self.config.enabled:
                 return False, "配置已更新，本次总结已取消", 1
-            response = await service_send(
-                self.ctx, text, stream_id, return_details=True, sync_to_maisaka_history=False
+            response = await self.send_card_or_text(
+                stream_id,
+                title=card_title,
+                badge=card_badge,
+                date_label=date_label,
+                overview=overview,
+                sections=sections,
+                fallback_text=text,
+                footer_note=foot_note,
             )
             sent = send_succeeded(response)
             return sent, "总结完成" if sent else "总结未送达，可稍后重试", 2 if sent else 1
@@ -1316,6 +1574,12 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         now = self.logical_now()
         if now.hour not in self.config.summary_hours:
             return
+        card_title = "早报" if now.hour < 12 else "晚报"
+        card_badge = f"{now.hour:02d}:00"
+        head_icon = "sun" if now.hour < 12 else "moon"
+        accent = "#B45309" if now.hour < 12 else "#1E3A5F"
+        date_label = now.strftime("%Y-%m-%d %H:%M")
+
         for target in self.effective_targets():
             if target.mode == "insight":
                 continue
@@ -1328,21 +1592,44 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             if key in self.store.data.setdefault("summaries", {}):
                 continue
             rows = [row for row in self.today_items() if self.permits(row, (platform, kind, value))]
-            if not rows:
-                continue
-            parts = [
-                await self.generate(render(self.config.summary_instruction, material="\n".join(chunk)))
-                for chunk in self.split_material(rows)
-            ]
-            text = "\n".join(parts)[: self.config.summary_max_chars]
             stream = await self.resolve_stream(
                 platform,
                 group_id=value if kind == "group" else "",
                 user_id=value if kind == "private" else "",
             )
+            if not stream:
+                continue
+            overview, sections, text = await self.build_digest_sections(rows) if rows else ("", [], "")
+            if self.config.include_group_recap and now.hour >= 15 and kind == "group":
+                try:
+                    grp_txt = await self.group_summary(stream, source_group=f"group:{platform}:{value}")
+                    if grp_txt and grp_txt != "今天没有符合条件的资料。":
+                        sections.append(
+                            {
+                                "title": "本群今日热聊回顾",
+                                "icon": "message_circle",
+                                "items": parse_summary_items(grp_txt),
+                            }
+                        )
+                        text = "\n\n".join(filter(None, [text, f"【本群今日回顾】\n{grp_txt}"]))[
+                            : self.config.summary_max_chars
+                        ]
+                except Exception:
+                    pass
+            if not sections and not text:
+                continue
             if stream and self.config.enabled and generation == self.generation:
-                sent = await service_send(
-                    self.ctx, text, stream, return_details=True, sync_to_maisaka_history=False
+                sent = await self.send_card_or_text(
+                    stream,
+                    title=card_title,
+                    badge=card_badge,
+                    date_label=date_label,
+                    overview=overview,
+                    sections=sections,
+                    fallback_text=text,
+                    footer_note=f"{now.strftime('%Y-%m-%d')} · {card_title}",
+                    accent=accent,
+                    head_icon=head_icon,
                 )
                 if send_succeeded(sent):
                     self.store.data["summaries"][key] = send_receipt(sent, key)
@@ -1363,8 +1650,15 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             text = await self.summary(target.source)
             if generation != self.generation or not self.config.enabled:
                 return
-            response = await service_send(
-                self.ctx, text, stream, return_details=True, sync_to_maisaka_history=False
+            response = await self.send_card_or_text(
+                stream,
+                title=card_title,
+                badge=card_badge,
+                date_label=date_label,
+                sections=[{"title": "要点整理", "icon": "flame", "items": parse_summary_items(text)}],
+                fallback_text=text,
+                accent=accent,
+                head_icon=head_icon,
             )
             if send_succeeded(response):
                 self.store.data["summaries"][key] = send_receipt(response, key)

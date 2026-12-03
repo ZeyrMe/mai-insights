@@ -43,6 +43,8 @@
     "frequency.get_adjust",
     "frequency.set_adjust",
     "send.text",
+    "render.html2png",
+    "send.image",
     "llm.generate",
     "maisaka.reply.generate",
     "message.get_by_time_in_chat"
