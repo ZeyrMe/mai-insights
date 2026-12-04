@@ -443,3 +443,121 @@ async def test_digest_card_renderer_and_historyless_delivery(plugin):
     send_txt.assert_awaited_once_with(
         "加粗文本", "stream-1", return_details=True, sync_to_maisaka_history=False
     )
+
+
+@pytest.mark.asyncio
+async def test_self_group_isolation_two_stage_json_digest_and_dual_track_group_summary(plugin):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from test_mai_insights.config_models import ObserveGroupSource
+    from test_mai_insights.renderer import parse_summary_items
+
+    # 1. parse_summary_items keeps multi-line continuation inside one item
+    parsed_items = parse_summary_items("- 主标题：第一段内容\n第二段补充细节\n- 第二条：独立内容")
+    assert len(parsed_items) == 2
+    assert parsed_items[0]["title"] == "主标题"
+    assert "第一段内容\n第二段补充细节" == parsed_items[0]["body"]
+
+    # 2. observe_message ignores short noise / pure emoji placeholders
+    plugin.config.observe_groups = [ObserveGroupSource(group="obs")]
+    plugin._set_context(
+        SimpleNamespace(
+            api=SimpleNamespace(get=AsyncMock(return_value=None)),
+            frequency=SimpleNamespace(
+                get_adjust=AsyncMock(return_value={"success": True, "value": 1.0}),
+                set_adjust=AsyncMock(return_value=True),
+            ),
+        )
+    )
+    await plugin.observe_message(
+        message={
+            "platform": "qq",
+            "session_id": "s_obs",
+            "processed_plain_text": "[表情包: 笑] 哈哈",
+            "time": plugin.logical_now().timestamp(),
+            "message_info": {"group_info": {"group_id": "obs"}, "user_info": {"user_id": "u1"}},
+        }
+    )
+    assert plugin.today_items() == []
+
+    # 3. build_digest_sections excludes self-shared links, compacts >35 items, and returns full overview
+    now = plugin.logical_now()
+    rows = [
+        {
+            "id": f"f{i}",
+            "title": f"资讯{i}",
+            "summary": f"内容{i}",
+            "source": "feed_a",
+            "published_at": now.isoformat(),
+        }
+        for i in range(42)
+    ]
+    rows.append(
+        {
+            "id": "self_link",
+            "title": "本群发过的帖子",
+            "summary": "不应在外部见闻重复",
+            "source": "group:qq:target1",
+            "published_at": now.isoformat(),
+        }
+    )
+    rows.append(
+        {
+            "id": "obs_link",
+            "title": "观察群项目",
+            "summary": "ArcMD 编辑器",
+            "source": "group:qq:obs",
+            "published_at": now.isoformat(),
+        }
+    )
+
+    prompts_seen = []
+
+    async def fake_generate(prompt):
+        prompts_seen.append(prompt)
+        if "客观提炼以下这批资讯" in prompt:
+            return "提炼批次结果"
+        if "整理以下其他群聊中值得关注的话题" in prompt:
+            return '{"topics": [{"title": "ArcMD", "body": "纯 Go 原生编辑器。"}]}'
+        return (
+            '{"overview": "这是一句完整不被截断的全天导读，涵盖全部 42 条资讯的核心趋势。",'
+            '"sections": [{"title": "AI 与开发", "items": [{"title": "端侧推理", "body": "第一段\\n第二段"}]}]}'
+        )
+
+    plugin.generate = fake_generate
+    overview, sections, _ = await plugin.build_digest_sections(rows, target_group_source="group:qq:target1")
+    assert overview.endswith("核心趋势。")
+    assert [s["title"] for s in sections] == ["AI 与开发", "其他群见闻"]
+    assert sections[0]["items"][0]["body"] == "第一段\n第二段"
+    assert sum("客观提炼以下这批资讯" in p for p in prompts_seen) == 2
+    assert all("本群发过的帖子" not in p for p in prompts_seen)
+
+    # 4. group_summary_structured uses rolling dual-track + dedupe when exceeding direct_max_chars
+    plugin.config.summary_direct_max_chars = 2000
+    long_msgs = [
+        {
+            "platform": "qq",
+            "processed_plain_text": f"第{i}条有效技术讨论内容" * 40,
+            "timestamp": now.timestamp(),
+            "message_info": {"user_info": {"user_id": f"u{i}"}},
+        }
+        for i in range(60)
+    ]
+    plugin._set_context(
+        SimpleNamespace(
+            message=SimpleNamespace(get_by_time_in_chat=AsyncMock(return_value=long_msgs)),
+        )
+    )
+    win_calls = []
+
+    async def fake_group_gen(prompt):
+        win_calls.append(prompt)
+        if "合并去重" in prompt:
+            return '{"topics": [{"title": "统一话题", "body": "合并后完整讨论脉络。"}]}'
+        return '{"topics": [{"title": "分段话题", "body": "局部讨论"}]}'
+
+    plugin.generate = fake_group_gen
+    grp_items, _ = await plugin.group_summary_structured("s_target", source_group="group:qq:target1")
+    assert len(win_calls) >= 3  # >=2 windows + 1 merge/dedupe pass
+    assert grp_items == [{"title": "统一话题", "body": "合并后完整讨论脉络。"}]

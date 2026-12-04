@@ -27,10 +27,11 @@ def _inline_md(raw_text: str) -> str:
 
 
 def parse_summary_items(raw_text: str) -> list[dict]:
-    """Parse LLM bulleted or plain summary text into clean structured rows."""
+    """Parse LLM bulleted or plain summary text into clean structured rows without splitting continuations."""
     lines = [line.strip() for line in (raw_text or "").splitlines() if line.strip()]
     items: list[dict] = []
     for line in lines:
+        has_marker = bool(re.match(r"^(?:[-*•]+|\d+[.)、])\s+", line))
         cleaned = re.sub(r"^(?:[-*•]+|\d+[.)、])\s*", "", line).strip()
         cleaned = re.sub(r"^#{1,4}\s+", "", cleaned).strip()
         if not cleaned:
@@ -43,6 +44,9 @@ def parse_summary_items(raw_text: str) -> list[dict]:
             head, tail = cleaned.split(": ", 1)
             clean_head = head.replace("**", "").strip(" *`：:")
             items.append({"title": clean_head, "body": tail.strip()})
+        elif items and not has_marker:
+            prev_body = items[-1].get("body") or ""
+            items[-1]["body"] = f"{prev_body}\n{cleaned}".strip() if prev_body else cleaned
         else:
             items.append({"title": "", "body": cleaned})
     if not items and (raw_text or "").strip():
