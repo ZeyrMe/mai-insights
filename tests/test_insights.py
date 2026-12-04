@@ -481,7 +481,8 @@ async def test_self_group_isolation_two_stage_json_digest_and_dual_track_group_s
     )
     assert plugin.today_items() == []
 
-    # 3. build_digest_sections excludes self-shared links, compacts >35 items, and returns full overview
+    # 3. build_digest_sections merges observation items into unified pool, excludes self-shared links,
+    #    runs single-pass for <=120 items, and compacts when >120 items
     now = plugin.logical_now()
     rows = [
         {
@@ -518,8 +519,6 @@ async def test_self_group_isolation_two_stage_json_digest_and_dual_track_group_s
         prompts_seen.append(prompt)
         if "客观提炼以下这批资讯" in prompt:
             return "提炼批次结果"
-        if "整理以下其他群聊中值得关注的话题" in prompt:
-            return '{"topics": [{"title": "ArcMD", "body": "纯 Go 原生编辑器。"}]}'
         return (
             '{"overview": "这是一句完整不被截断的全天导读，涵盖全部 42 条资讯的核心趋势。",'
             '"sections": [{"title": "AI 与开发", "items": [{"title": "端侧推理", "body": "第一段\\n第二段"}]}]}'
@@ -528,24 +527,57 @@ async def test_self_group_isolation_two_stage_json_digest_and_dual_track_group_s
     plugin.generate = fake_generate
     overview, sections, _ = await plugin.build_digest_sections(rows, target_group_source="group:qq:target1")
     assert overview.endswith("核心趋势。")
-    assert [s["title"] for s in sections] == ["AI 与开发", "其他群见闻"]
+    assert [s["title"] for s in sections] == ["AI 与开发"]
     assert sections[0]["items"][0]["body"] == "第一段\n第二段"
-    assert sum("客观提炼以下这批资讯" in p for p in prompts_seen) == 2
-    assert all("本群发过的帖子" not in p for p in prompts_seen)
+    assert len(prompts_seen) == 1  # single-pass for 43 items (<=120)
+    assert "观察群项目" in prompts_seen[0]
+    assert "本群发过的帖子" not in prompts_seen[0]
 
-    # 4. group_summary_structured uses rolling dual-track + dedupe when exceeding direct_max_chars
+    # >120 items triggers batch compaction without dropping tail items
+    prompts_seen.clear()
+    many_rows = [
+        {
+            "id": f"m{i}",
+            "title": f"资讯{i}",
+            "summary": f"内容{i}",
+            "source": "feed_a",
+            "published_at": now.isoformat(),
+        }
+        for i in range(125)
+    ]
+    await plugin.build_digest_sections(many_rows)
+    assert sum("客观提炼以下这批资讯" in p for p in prompts_seen) == 4  # ceil(125/40)
+
+    # 4. group_summary_structured filters mai-circle bots and uses rolling dual-track + dedupe
     plugin.config.summary_direct_max_chars = 2000
     long_msgs = [
         {
             "platform": "qq",
-            "processed_plain_text": f"第{i}条有效技术讨论内容" * 40,
+            "processed_plain_text": "第三方Bot消息不应该出现在群聊回顾里",
             "timestamp": now.timestamp(),
-            "message_info": {"user_info": {"user_id": f"u{i}"}},
-        }
-        for i in range(60)
+            "message_info": {"user_info": {"user_id": "bot_u"}},
+        },
+        *[
+            {
+                "platform": "qq",
+                "processed_plain_text": f"第{i}条有效技术讨论内容" * 40,
+                "timestamp": now.timestamp(),
+                "message_info": {"user_info": {"user_id": f"u{i}"}},
+            }
+            for i in range(60)
+        ],
     ]
     plugin._set_context(
         SimpleNamespace(
+            api=SimpleNamespace(
+                get=AsyncMock(return_value=True),
+                call=AsyncMock(
+                    side_effect=lambda name, **kw: {
+                        "success": True,
+                        "data": {"value": kw.get("user_id") == "bot_u"},
+                    }
+                ),
+            ),
             message=SimpleNamespace(get_by_time_in_chat=AsyncMock(return_value=long_msgs)),
         )
     )
@@ -560,4 +592,5 @@ async def test_self_group_isolation_two_stage_json_digest_and_dual_track_group_s
     plugin.generate = fake_group_gen
     grp_items, _ = await plugin.group_summary_structured("s_target", source_group="group:qq:target1")
     assert len(win_calls) >= 3  # >=2 windows + 1 merge/dedupe pass
+    assert all("第三方Bot消息" not in call for call in win_calls)
     assert grp_items == [{"title": "统一话题", "body": "合并后完整讨论脉络。"}]

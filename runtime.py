@@ -247,3 +247,14 @@ async def service_send(ctx: Any, text: str, stream_id: str, **kwargs: Any) -> An
         return await ctx.send.text(text, stream_id, **kwargs)
     finally:
         await optional_api(ctx, "zeyr.mai-day.revoke_service_send", stream_id=stream_id, text=text)
+
+
+async def service_send_image(ctx: Any, image_base64: str, stream_id: str, **kwargs: Any) -> Any:
+    """Authorize a rendered service card image when mai-day sleep silence is active."""
+    await optional_api(ctx, "zeyr.mai-day.authorize_service_send", stream_id=stream_id, text="", kind="image")
+    try:
+        return await ctx.send.image(image_base64, stream_id, **kwargs)
+    finally:
+        await optional_api(
+            ctx, "zeyr.mai-day.revoke_service_send", stream_id=stream_id, text="", kind="image"
+        )

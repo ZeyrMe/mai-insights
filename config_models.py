@@ -551,13 +551,13 @@ class Config(PluginConfigBase):
         },
     )
     summary_direct_max_chars: int = Field(
-        default=25000,
+        default=60000,
         ge=2000,
-        le=80000,
+        le=120000,
         description="群聊清洗后总字数不超过此值时，单次直出总结；超出则走滚动双轨分段再合并去重。",
         json_schema_extra={
             "label": "群总结直出字数阈值",
-            "hint": "单位：字数（默认 25000）。阈值内一次调用模型看全天脉络，既连贯又省额度。",
+            "hint": "单位：字数（默认 60000）。阈值内一次调用模型看全天脉络，既连贯又省额度。",
         },
     )
     group_summary_instruction: str = Field(
