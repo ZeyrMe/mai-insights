@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from .config_models import Config, Feed, ObserveGroupSource, TargetRule
 from .ecosystem import ChatIdentity, EcosystemMixin, anchor
 from .frequency_lease import FrequencyLease, peer_state, yield_peer
+from .llm_json import strip_json_fence
 from .network import origin, read_endpoint, verification_page
 from .renderer import parse_summary_items, render_digest_card
 from .runtime import (
@@ -65,13 +66,6 @@ def _denoise_chat_text(text: str) -> str:
     """Strip media/emoji placeholders and collapse whitespace for chat message filtering."""
     cleaned = _MEDIA_PLACEHOLDER_RE.sub(" ", str(text or ""))
     return re.sub(r"\s+", " ", cleaned).strip()
-
-
-def _extract_json_block(raw: str) -> str:
-    text = str(raw or "").strip()
-    if text.startswith("```"):
-        text = text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-    return text
 
 
 def _strip_markdown(text: str) -> str:
@@ -834,9 +828,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             maps = [
                 await self.digest_chunk("\n".join(group)) if len(group) > 1 else group[0] for group in groups
             ]
-        raw = maps[0].strip()
-        if raw.startswith("```"):
-            raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0]
+        raw = strip_json_fence(maps[0])
         try:
             output = Digest.model_validate_json(raw)
         except ValidationError:
@@ -1420,7 +1412,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             return [], "今天没有符合条件的资料。"
 
         def _parse_topics(raw_resp: str) -> list[dict]:
-            cleaned_json = _extract_json_block(raw_resp)
+            cleaned_json = strip_json_fence(raw_resp)
             try:
                 parsed = GroupTopics.model_validate_json(cleaned_json)
                 topics = [
@@ -1458,7 +1450,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                 )
             )
             items = _parse_topics(raw)
-            is_json = _extract_json_block(raw).startswith("{")
+            is_json = strip_json_fence(raw).startswith("{")
             plain = _topics_to_text(items, raw) if is_json else raw[: self.config.summary_max_chars]
             return items, plain
 
@@ -1636,7 +1628,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             )
             raw_digest = await self.generate(layout_prompt)
             try:
-                parsed = StructuredDigest.model_validate_json(_extract_json_block(raw_digest))
+                parsed = StructuredDigest.model_validate_json(strip_json_fence(raw_digest))
                 overview = _strip_markdown(parsed.overview)
                 for sec in parsed.sections:
                     clean_items = [

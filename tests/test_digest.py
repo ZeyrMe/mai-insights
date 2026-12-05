@@ -3,6 +3,7 @@ from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import pytest
 from conftest import module
 from test_mai_insights.config_models import TargetRule
 
@@ -16,7 +17,7 @@ def make(tmp_path):
     return p
 
 
-async def test_collection_uses_zero_models_and_batch_commits_only_after_reduce(tmp_path):
+async def test_collection_uses_zero_models_and_batch_commits_only_after_reduce(tmp_path, json_wrap):
     p = make(tmp_path)
     p.config.max_items = 1  # 精选容量不能截断原料
     for i in range(3):
@@ -32,7 +33,7 @@ async def test_collection_uses_zero_models_and_batch_commits_only_after_reduce(t
     output = json.dumps(
         {"overview": "全貌", "insights": [{"item_id": item_id, "text": "好玩的角度"}]}, ensure_ascii=False
     )
-    p.generate = AsyncMock(return_value=output)
+    p.generate = AsyncMock(return_value=json_wrap(output))
     await p.prepare(force=True)
     assert p.generate.await_count >= 4
     assert all(row["digested"] for row in p.today_items())
@@ -47,15 +48,40 @@ async def test_collection_uses_zero_models_and_batch_commits_only_after_reduce(t
     assert p.generate.await_count == before
 
 
-async def test_failed_digest_keeps_all_raw_items_pending(tmp_path):
+@pytest.mark.parametrize(
+    "output",
+    [
+        "not json",
+        '```json\n{"overview":"全貌", "insights":[]}',
+        '```json\n{"overview":"全貌", "insights":[]}\n```\n解释',
+        '```json\n{"overview":"全貌", "insights":[{"item_id":"unknown", "text":"角度"}]}\n```',
+    ],
+)
+async def test_failed_digest_keeps_all_raw_items_pending(tmp_path, output):
     p = make(tmp_path)
     p.add_item(
         title="材料", summary="原文", url="https://news.example/a", published_at=p.logical_now(), source="f"
     )
-    p.generate = AsyncMock(return_value="not json")
+    p.generate = AsyncMock(return_value=output)
     await p.prepare(force=True)
     assert not p.today_items()[0].get("digested")
     assert "digest_at" not in p.store.data
+
+
+async def test_direct_group_topics_json_becomes_readable_summary(tmp_path, json_wrap):
+    p = make(tmp_path)
+    p.ctx.message = SimpleNamespace(
+        get_by_time_in_chat=AsyncMock(
+            return_value=[{"processed_plain_text": "今天讨论了新版本", "user_id": "u", "platform": "qq"}]
+        )
+    )
+    p.generate = AsyncMock(
+        return_value=json_wrap('{"topics":[{"title":"新版本","body":"支持了更方便的操作。"}]}')
+    )
+    items, text = await p.group_summary_structured("s")
+    assert items == [{"title": "新版本", "body": "支持了更方便的操作。"}]
+    assert text == "- 新版本：支持了更方便的操作。"
+    p.generate.assert_awaited_once()
 
 
 async def test_new_observation_sources_are_always_muted_and_have_tags(tmp_path):

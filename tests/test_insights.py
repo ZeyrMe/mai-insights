@@ -446,7 +446,7 @@ async def test_digest_card_renderer_and_historyless_delivery(plugin):
 
 
 @pytest.mark.asyncio
-async def test_self_group_isolation_two_stage_json_digest_and_dual_track_group_summary(plugin):
+async def test_self_group_isolation_two_stage_json_digest_and_dual_track_group_summary(plugin, json_wrap):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
@@ -519,7 +519,7 @@ async def test_self_group_isolation_two_stage_json_digest_and_dual_track_group_s
         prompts_seen.append(prompt)
         if "客观提炼以下这批资讯" in prompt:
             return "提炼批次结果"
-        return (
+        return json_wrap(
             '{"overview": "这是一句完整不被截断的全天导读，涵盖全部 42 条资讯的核心趋势。",'
             '"sections": [{"title": "AI 与开发", "items": [{"title": "端侧推理", "body": "第一段\\n第二段"}]}]}'
         )
@@ -586,8 +586,8 @@ async def test_self_group_isolation_two_stage_json_digest_and_dual_track_group_s
     async def fake_group_gen(prompt):
         win_calls.append(prompt)
         if "合并去重" in prompt:
-            return '{"topics": [{"title": "统一话题", "body": "合并后完整讨论脉络。"}]}'
-        return '{"topics": [{"title": "分段话题", "body": "局部讨论"}]}'
+            return json_wrap('{"topics": [{"title": "统一话题", "body": "合并后完整讨论脉络。"}]}')
+        return json_wrap('{"topics": [{"title": "分段话题", "body": "局部讨论"}]}')
 
     plugin.generate = fake_group_gen
     grp_items, _ = await plugin.group_summary_structured("s_target", source_group="group:qq:target1")
