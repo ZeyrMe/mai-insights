@@ -669,3 +669,11 @@ async def test_query_matches_share_angle_for_followup_questions(plugin):
     ]
     response = await plugin.query_insights(topic="桌面机器人")
     assert response["data"]["items"][0]["id"] == "item"
+
+
+def test_share_quiet_minutes_cannot_exceed_active_recent_minutes():
+    from pydantic import ValidationError
+    from test_mai_insights.config_models import Config
+
+    with pytest.raises(ValidationError):
+        Config(share_quiet_minutes=150, active_recent_minutes=120)
