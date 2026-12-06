@@ -1000,9 +1000,8 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                 )
         return {"action": "continue"}
 
-    def local_share_allowed(self, target, *, require_window=True):
-        stamp = self.store.data.setdefault("cooldowns", {}).get(target)
-        # Explicit targets are mandatory; compatibility callers with opaque names use legacy local tests only.
+    @staticmethod
+    def share_target_key(target):
         try:
             platform, kind, value = anchor(target)
         except ValueError:
@@ -1011,22 +1010,35 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                 kind = "group"
             else:
                 platform, kind, value = "qq", "group", target
-        key = f"{platform}:{kind}:{value}"
+        return f"{platform}:{kind}:{value}"
+
+    def local_share_allowed(self, target, *, require_window=True):
+        key = self.share_target_key(target)
+        now = self.logical_now()
         active = self.store.data.get("activity", {}).get(key)
-        if ":" in target and (
-            not active
-            or self.logical_now() - datetime.fromisoformat(active)
-            > timedelta(minutes=self.config.active_recent_minutes)
+        if not active:
+            return False
+        quiet = now - datetime.fromisoformat(active)
+        if (
+            not timedelta(minutes=self.config.share_quiet_minutes)
+            <= quiet
+            <= timedelta(minutes=self.config.active_recent_minutes)
         ):
             return False
-        hour = self.logical_now().hour
+        count_key = f"{now.astimezone(self.zone).date()}:{key}"
+        if self.store.data.get("share_counts", {}).get(count_key, 0) >= self.config.max_shares_per_day:
+            return False
+        cooldowns = self.store.data.get("cooldowns", {})
+        for name in (key, target):
+            stamp = cooldowns.get(name)
+            if stamp and now < datetime.fromisoformat(stamp) + timedelta(
+                minutes=self.config.share_cooldown_minutes
+            ):
+                return False
+        hour = now.hour
         start, end = self.config.fallback_open_start_hour, self.config.fallback_open_end_hour
         in_window = start <= hour < end if start < end else hour >= start or hour < end
-        return (in_window or not require_window) and (
-            not stamp
-            or self.logical_now()
-            >= datetime.fromisoformat(stamp) + timedelta(minutes=self.config.share_cooldown_minutes)
-        )
+        return in_window or not require_window
 
     async def resolve_stream(self, platform, *, group_id="", user_id=""):
         response = await (
@@ -1146,6 +1158,8 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         try:
             if not self.config.enabled or not self.config.share_enabled:
                 return False
+            if not self.local_share_allowed(target, require_window=False):
+                return False
             if item.get("shared_link"):
                 try:
                     destination = anchor(target)
@@ -1175,8 +1189,6 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             if generation != self.generation or not self.config.enabled or not self.config.share_enabled:
                 return False
             text = generated["text"].strip()
-            if item.get("shared_link"):
-                text = "有群友分享了这条外部内容。\n" + text
             if lease:
                 authorization = await self.call(
                     "zeyr.mai-day.authorize_share", lease_id=lease["id"], text=text
@@ -1184,6 +1196,8 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                 if not authorization or not authorization.get("value"):
                     return False
             if generation != self.generation or not self.config.enabled or not self.config.share_enabled:
+                return False
+            if not self.local_share_allowed(target, require_window=False):
                 return False
             response = await self.ctx.send.text(
                 text, stream, return_details=True, sync_to_maisaka_history=True
@@ -1213,13 +1227,23 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                 await self.flush_outbox()
 
     def mark_delivery(self, item_id, stream, receipt, target=""):
+        first_delivery = f"{stream}:{item_id}" not in self.store.data["shared"]
         self.store.data["shared"][f"{stream}:{item_id}"] = {
             "receipt_id": receipt,
             "at": self.logical_now().isoformat(),
         }
         if target:
             self.store.data["shared"][f"{target}:{item_id}"] = receipt
+            key = self.share_target_key(target)
             self.store.data.setdefault("cooldowns", {})[target] = self.logical_now().isoformat()
+            self.store.data["cooldowns"][key] = self.logical_now().isoformat()
+            if first_delivery:
+                counts = self.store.data.setdefault("share_counts", {})
+                today = self.logical_now().astimezone(self.zone).date().isoformat()
+                counts = {k: v for k, v in counts.items() if k[:10] == today}
+                count_key = f"{today}:{key}"
+                counts[count_key] = counts.get(count_key, 0) + 1
+                self.store.data["share_counts"] = counts
         self.store.mark_dirty()
 
     async def flush_outbox(self):
@@ -1241,7 +1265,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
 
     @Tool(
         "query_today_insights",
-        description="查询今日已整理的资讯与群聊话题。",
+        description="查询今日已整理的资讯与群聊话题；当群友追问你刚分享或刷到的某条消息细节或出处时调用。",
         parameters={"topic": {"type": "string", "default": ""}},
         visibility="visible",
     )
@@ -1257,7 +1281,11 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             else []
         )
         if topic:
-            rows = [row for row in rows if topic.casefold() in (row["title"] + row["summary"]).casefold()]
+            rows = [
+                row
+                for row in rows
+                if topic.casefold() in (row["title"] + row["summary"] + row.get("insight", "")).casefold()
+            ]
         return result(
             {"calendar_date": self.calendar_date().isoformat(), "items": self.public_insights(rows)}
         )

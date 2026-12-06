@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 from conftest import module
@@ -172,6 +172,9 @@ def test_prune_cleans_expired_cache_rows_and_obsolete_feed_validators(plugin):
 
 
 def test_local_share_cooldown(plugin):
+    plugin.store.data["activity"] = {
+        "qq:group:group": (plugin.logical_now() - timedelta(minutes=8)).isoformat()
+    }
     assert plugin.local_share_allowed("group")
     plugin.store.data["cooldowns"]["group"] = plugin.logical_now().isoformat()
     assert not plugin.local_share_allowed("group")
@@ -311,7 +314,9 @@ async def test_share_records_delivery_without_sdk_success_field(plugin):
             send=SimpleNamespace(text=AsyncMock(return_value={"sent": True, "message_id": "receipt"})),
         )
     )
-    plugin.store.data["activity"] = {"qq:group:target": plugin.logical_now().isoformat()}
+    plugin.store.data["activity"] = {
+        "qq:group:target": (plugin.logical_now() - timedelta(minutes=8)).isoformat()
+    }
     assert await plugin.send_item({"id": "item", "insight": "材料"}, "s", "qq:target")
     assert plugin.store.data["shared"]["qq:target:item"] == "receipt"
 
@@ -594,3 +599,73 @@ async def test_self_group_isolation_two_stage_json_digest_and_dual_track_group_s
     assert len(win_calls) >= 3  # >=2 windows + 1 merge/dedupe pass
     assert all("第三方Bot消息" not in call for call in win_calls)
     assert grp_items == [{"title": "统一话题", "body": "合并后完整讨论脉络。"}]
+
+
+@pytest.mark.parametrize("target", ["target", "qq:target", "qq:group:target"])
+def test_share_requires_activity_quiet_period_and_daily_budget(plugin, target):
+    assert not plugin.local_share_allowed(target)
+    now = plugin.logical_now()
+    plugin.store.data["activity"] = {"qq:group:target": now.isoformat()}
+    assert not plugin.local_share_allowed(target)
+    plugin.store.data["activity"]["qq:group:target"] = (now - timedelta(minutes=8)).isoformat()
+    assert plugin.local_share_allowed(target)
+    plugin.store.data["activity"]["qq:group:target"] = (now - timedelta(minutes=121)).isoformat()
+    assert not plugin.local_share_allowed(target)
+    plugin.store.data["activity"]["qq:group:target"] = (now - timedelta(minutes=8)).isoformat()
+    plugin.store.data["share_counts"] = {"2026-11-27:qq:group:target": 3}
+    assert not plugin.local_share_allowed(target)
+    plugin.logical_now = lambda: now + timedelta(days=1)
+    plugin.store.data["activity"]["qq:group:target"] = (
+        plugin.logical_now() - timedelta(minutes=8)
+    ).isoformat()
+    assert plugin.local_share_allowed(target)
+
+
+def test_delivery_budget_is_idempotent_persistent_and_aliases_share_cooldown(plugin):
+    now = plugin.logical_now()
+    plugin.mark_delivery("item", "s", "receipt", "qq:target")
+    plugin.mark_delivery("item", "s", "receipt", "qq:target")
+    assert plugin.store.data["share_counts"] == {"2026-11-27:qq:group:target": 1}
+    plugin.store.save()
+    plugin.store = module.StateFile(plugin.store.path, module.initial_state())
+    plugin.store.data["activity"] = {"qq:group:target": (now - timedelta(minutes=8)).isoformat()}
+    assert not plugin.local_share_allowed("target")
+
+
+async def test_day_reservation_does_not_bypass_hot_chat_or_daily_limit(plugin):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    plugin._set_context(SimpleNamespace(api=SimpleNamespace(get=AsyncMock(return_value=True))))
+    plugin.store.data["activity"] = {"qq:group:target": plugin.logical_now().isoformat()}
+    assert not await plugin.send_item({"id": "item", "insight": "材料"}, "s", "target")
+    plugin.ctx.api.get.assert_not_awaited()
+
+
+def test_old_default_instructions_upgrade_at_current_version_but_custom_ones_stay():
+    from test_mai_insights.config_models import Config
+
+    old = "像平时看到有趣内容跟朋友分享一样，用当下语气自然聊一两句这条内容，不要写成新闻播报。"
+    p = module.Plugin()
+    p.set_plugin_config({"plugin": {"config_version": "0.2.0"}, "share_instruction": old})
+    assert p.config.share_instruction == Config().share_instruction
+    p.set_plugin_config({"plugin": {"config_version": "0.2.0"}, "share_instruction": "自定义语气"})
+    assert p.config.share_instruction == "自定义语气"
+
+
+async def test_query_matches_share_angle_for_followup_questions(plugin):
+    from unittest.mock import AsyncMock
+
+    plugin.in_scope = AsyncMock(return_value=True)
+    plugin.permits = lambda row, target: True
+    plugin.today_items = lambda: [
+        {
+            "id": "item",
+            "title": "普通标题",
+            "summary": "普通摘要",
+            "prepared": True,
+            "insight": "桌面机器人很有趣",
+        }
+    ]
+    response = await plugin.query_insights(topic="桌面机器人")
+    assert response["data"]["items"][0]["id"] == "item"
