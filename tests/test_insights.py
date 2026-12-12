@@ -259,7 +259,12 @@ async def test_group_summary_reads_host_messages_in_ordinary_group(plugin, unwra
     assert datetime.fromtimestamp(float(args.args[1]), plugin.zone).hour == 0
     assert float(args.args[2]) == plugin.logical_now().timestamp()
     plugin.ctx.send.text.assert_awaited_once_with(
-        "工具总结", "destination", return_details=True, sync_to_maisaka_history=False
+        "工具总结",
+        "destination",
+        service_output=True,
+        service_grant_id="",
+        return_details=True,
+        sync_to_maisaka_history=False,
     )
     assert "今天讨论了新版本" in plugin.ctx.llm.generate.await_args.args[0]
 
@@ -432,7 +437,12 @@ async def test_digest_card_renderer_and_historyless_delivery(plugin):
     assert html2png.await_args.kwargs["full_page"] is True
     assert html2png.await_args.kwargs["allow_network"] is False
     send_img.assert_awaited_once_with(
-        "ZmFrZS1wbmc=", "stream-1", return_details=True, sync_to_maisaka_history=False
+        "ZmFrZS1wbmc=",
+        "stream-1",
+        service_output=True,
+        service_grant_id="",
+        return_details=True,
+        sync_to_maisaka_history=False,
     )
     send_txt.assert_not_awaited()
 
@@ -446,7 +456,12 @@ async def test_digest_card_renderer_and_historyless_delivery(plugin):
         fallback_text="**加粗**文本",
     )
     send_txt.assert_awaited_once_with(
-        "加粗文本", "stream-1", return_details=True, sync_to_maisaka_history=False
+        "加粗文本",
+        "stream-1",
+        service_output=True,
+        service_grant_id="",
+        return_details=True,
+        sync_to_maisaka_history=False,
     )
 
 

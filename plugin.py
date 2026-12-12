@@ -25,6 +25,7 @@ from .network import origin, read_endpoint, verification_page
 from .renderer import parse_summary_items, render_digest_card
 from .runtime import (
     StateFile,
+    confirmed_api,
     identity,
     render,
     result,
@@ -51,6 +52,17 @@ def _title_similarity(a: str, b: str) -> float:
     grams_b = {b[i : i + 3] for i in range(len(b) - 2)}
     union = grams_a | grams_b
     return (len(grams_a & grams_b) / len(union)) if union else 0.0
+
+
+def _truncate_complete(text: str, limit: int) -> str:
+    text = _strip_markdown(text).strip()
+    if len(text) <= limit:
+        return text
+    prefix = text[: max(0, limit - 1)]
+    boundary = max(prefix.rfind(mark) for mark in ("\n", "。", "！", "？", ". ", "! ", "? "))
+    if boundary >= limit // 2:
+        prefix = prefix[: boundary + (1 if prefix[boundary] in "。！？" else 0)]
+    return prefix.rstrip() + "…"
 
 
 def clean(value):
@@ -473,6 +485,11 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             return result(error="无效群分享")
         if not await self.target_in_scope(platform, group_id=group, user_id=sender):
             return result(error="来源群不在采集范围")
+        bot = await confirmed_api(
+            getattr(self, "_ctx", None), "zeyr.mai-circle.is_bot", platform=platform, user_id=sender
+        )
+        if bot and bot.get("value"):
+            return result({"skipped": "known_bot"})
         source = f"group:{platform}:{group}"
         share = {
             "origin_kind": origin_kind,
@@ -891,12 +908,23 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                 by_bucket.setdefault(bucket, []).append(row)
             covered = [item["title"] for item in self.today_items() if item.get("prepared")][-25:]
             outputs = []
-            try:
-                for bucket_rows in by_bucket.values():
+            failures = self.store.data.setdefault("digest_retries", {})
+            for bucket, bucket_rows in by_bucket.items():
+                retry = failures.get(bucket, {})
+                if not force and retry.get("retry_at") and now < datetime.fromisoformat(retry["retry_at"]):
+                    continue
+                try:
                     outputs.append((bucket_rows, await self.digest_source(bucket_rows, covered=covered)))
-            except ValueError as exc:
-                self.ctx.logger.warning("见闻整理未完成，保留原始条目等待重试：%s", exc)
-                return
+                    failures.pop(bucket, None)
+                except (ValueError, RuntimeError, TimeoutError) as exc:
+                    attempts = int(retry.get("attempts", 0)) + 1
+                    failures[bucket] = {
+                        "attempts": attempts,
+                        "retry_at": (
+                            now + timedelta(seconds=min(3600, 60 * 2 ** min(attempts, 6)))
+                        ).isoformat(),
+                    }
+                    self.ctx.logger.warning("见闻整理未完成，保留原始条目等待重试：%s", exc)
             if generation != self.generation or not self.config.enabled:
                 return
             digests = self.store.data.setdefault("digests", [])
@@ -916,7 +944,8 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                         "at": now.isoformat(),
                     }
                 )
-            self.store.data["digest_at"] = now.isoformat()
+            if not failures and outputs:
+                self.store.data["digest_at"] = now.isoformat()
             await self.store.commit()
 
     async def get_config_widget_state(self):
@@ -969,7 +998,10 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             await self.silence_observation(stream, platform, user, group)
         if message.get("is_bot") or message.get("is_self"):
             return {"action": "continue"}
-        bot = await self.call_optional("zeyr.mai-circle.is_bot", platform=platform, user_id=user)
+        try:
+            bot = await confirmed_api(self.ctx, "zeyr.mai-circle.is_bot", platform=platform, user_id=user)
+        except (RuntimeError, TimeoutError):
+            return {"action": "continue"}
         if bot and bot.get("value"):
             return {"action": "continue"}
         target = f"{platform}:group:{group}" if group else f"{platform}:private:{user}"
@@ -1368,7 +1400,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             ensure_ascii=False,
         )
         text = await self.generate(render(self.config.summary_instruction, material=material[:30000]))
-        return text[: self.config.summary_max_chars]
+        return _truncate_complete(text, self.config.summary_max_chars)
 
     async def group_summary(self, stream, source_group=""):
         _, text = await self.group_summary_structured(stream, source_group=source_group)
@@ -1408,7 +1440,9 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             row_platform, user, _, _ = identity(row)
             if row_platform and user and (row_platform, user) not in bot_cache:
                 bot_resp = (
-                    await self.call_optional("zeyr.mai-circle.is_bot", platform=row_platform, user_id=user)
+                    await confirmed_api(
+                        self.ctx, "zeyr.mai-circle.is_bot", platform=row_platform, user_id=user
+                    )
                     if hasattr(self.ctx, "api")
                     else None
                 )
@@ -1459,11 +1493,11 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
 
         def _topics_to_text(items: list[dict], raw_fallback: str = "") -> str:
             if not items:
-                return _strip_markdown(raw_fallback)[: self.config.summary_max_chars]
+                return _truncate_complete(raw_fallback, self.config.summary_max_chars)
             lines = [
                 f"- {it['title']}：{it['body']}" if it.get("title") else f"- {it['body']}" for it in items
             ]
-            return "\n".join(lines)[: self.config.summary_max_chars]
+            return _truncate_complete("\n".join(lines), self.config.summary_max_chars)
 
         total_chars = sum(len(m["text"]) for m in material)
         if (
@@ -1479,7 +1513,11 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             )
             items = _parse_topics(raw)
             is_json = strip_json_fence(raw).startswith("{")
-            plain = _topics_to_text(items, raw) if is_json else raw[: self.config.summary_max_chars]
+            plain = (
+                _topics_to_text(items, raw)
+                if is_json
+                else _truncate_complete(raw, self.config.summary_max_chars)
+            )
             return items, plain
 
         # Rolling dual-track for high-volume groups exceeding direct threshold
@@ -1681,7 +1719,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                     sections.append({"title": "今日见闻", "icon": "newspaper", "items": fallback_items})
                     text_parts.append(f"【今日见闻】\n{_strip_markdown(raw_digest)}")
 
-        return overview, sections, "\n\n".join(text_parts)[: self.config.summary_max_chars]
+        return overview, sections, _truncate_complete("\n\n".join(text_parts), self.config.summary_max_chars)
 
     @Command("summarize", pattern=r"^/总结(?:\s+(?P<scope>群内|全网|全部)(?:\s+(?P<group_id>\S+))?)?$")
     async def summarize_command(self, message=None, matched_groups=None, stream_id="", **kwargs):
