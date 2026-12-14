@@ -1,21 +1,45 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from datetime import timedelta
 
-from .config_models import TargetRule
+from .config_models import SummaryTarget, TargetRule
 from .ecosystem import anchor
 from .renderer import parse_summary_items
-from .runtime import send_receipt, send_succeeded
+from .runtime import PeerRejected, send_receipt, send_succeeded
 
 MAX_DELIVERY_ATTEMPTS = 5
 MAX_SETTLEMENT_ATTEMPTS = 8
 SETTLEMENT_TTL = 24 * 3600
 SETTLEMENT_CAPACITY = 512
+EVENT_TEXT_LIMIT = 4000
 
 
 def backoff(attempts):
     return min(3600, 60 * 2 ** min(6, attempts - 1))
+
+
+def valid_timestamp(value):
+    return type(value) is int or (type(value) is float and math.isfinite(value))
+
+
+def summary_destination(target):
+    if isinstance(target, TargetRule):
+        return anchor(target.chat)
+    return target.platform, "group" if target.group_id else "private", target.group_id or target.user_id
+
+
+def canonical_summary_key(key):
+    try:
+        date, hour, name = key.split(":", 2)
+        if name.startswith("target:"):
+            destination = anchor(name.removeprefix("target:"))
+        else:
+            destination = summary_destination(SummaryTarget.model_validate_json(name))
+        return f"{date}:{hour}:target:{':'.join(destination)}"
+    except ValueError:
+        return key
 
 
 class DeliveryMixin:
@@ -23,13 +47,40 @@ class DeliveryMixin:
         now = self.logical_now().timestamp()
         for name in ("share_retries", "summary_retries"):
             retries = self.store.data.get(name, {})
+            if not isinstance(retries, dict):
+                self.store.data[name] = {}
+                self.store.mark_dirty()
+                continue
             for key, retry in list(retries.items()):
-                if retry["expires_at"] <= now:
+                if (
+                    not isinstance(retry, dict)
+                    or not valid_timestamp(retry.get("expires_at"))
+                    or retry["expires_at"] <= now
+                    or not valid_timestamp(retry.get("retry_at"))
+                    or type(retry.get("attempts")) is not int
+                    or retry["attempts"] < 0
+                ):
                     del retries[key]
                     self.store.mark_dirty()
         for key, draft in list(self.summary_drafts.items()):
             if draft["expires_at"] <= now:
                 del self.summary_drafts[key]
+
+    def migrate_summary_keys(self):
+        receipts = self.store.data["summaries"]
+        retries = self.store.data.get("summary_retries", {})
+        for old in list(receipts):
+            key = canonical_summary_key(old)
+            if old != key:
+                receipts.setdefault(key, receipts.pop(old))
+                self.store.mark_dirty()
+        for old in list(retries):
+            key = canonical_summary_key(old)
+            if old != key or key in receipts:
+                retry = retries.pop(old)
+                if key not in receipts and retry["attempts"] > retries.get(key, {}).get("attempts", 0):
+                    retries[key] = retry
+                self.store.mark_dirty()
 
     def delivery_due(self, kind, key):
         retry = self.store.data.get(f"{kind}_retries", {}).get(key)
@@ -74,19 +125,24 @@ class DeliveryMixin:
             return
         async with self.summary_lock:
             self.prune_deliveries()
+            self.migrate_summary_keys()
             generation = self.generation
-            targets = {
-                f"target:{target.chat}": target
-                for target in self.effective_targets()
-                if target.mode != "insight"
-            }
-            targets.update({target.model_dump_json(): target for target in self.config.summary_targets})
+            targets = {}
+            for target in self.config.summary_targets:
+                if target.group_id or target.user_id:
+                    targets.setdefault(summary_destination(target), target)
+            for target in self.effective_targets():
+                destination = summary_destination(target)
+                if target.mode == "insight":
+                    targets.pop(destination, None)
+                else:
+                    targets[destination] = target
             slots = list(self.summary_slots())
             limit = asyncio.Semaphore(3)
 
-            async def deliver(name, target):
+            async def deliver(destination, target):
                 for slot, deadline in slots:
-                    key = f"{slot.date()}:{slot.hour}:{name}"
+                    key = f"{slot.date()}:{slot.hour}:target:{':'.join(destination)}"
                     if key in self.store.data["summaries"] or not self.delivery_due("summary", key):
                         continue
                     async with limit:
@@ -94,9 +150,7 @@ class DeliveryMixin:
                         if generation != self.generation or not self.config.enabled or remaining <= 0:
                             continue
                         try:
-                            async with asyncio.timeout(
-                                min(remaining, 4 * self.config.generation_timeout_seconds + 30)
-                            ):
+                            async with asyncio.timeout(remaining):
                                 await self.deliver_summary(target, slot, key, generation, deadline)
                         except Exception as exc:
                             if generation == self.generation and key not in self.store.data["summaries"]:
@@ -106,16 +160,15 @@ class DeliveryMixin:
                                     logger.warning("见闻定时总结未完成，原因 %s", type(exc).__name__)
 
             if slots:
-                await asyncio.gather(*(deliver(name, target) for name, target in targets.items()))
+                await asyncio.gather(
+                    *(deliver(destination, target) for destination, target in targets.items())
+                )
             await self.store.flush()
 
     async def deliver_summary(self, target, slot, key, generation, deadline):
-        if isinstance(target, TargetRule):
-            platform, kind, value = anchor(target.chat)
-            group = value if kind == "group" else ""
-            user = value if kind == "private" else ""
-        else:
-            platform, group, user = target.platform, target.group_id, target.user_id
+        platform, kind, value = summary_destination(target)
+        group = value if kind == "group" else ""
+        user = value if kind == "private" else ""
         if (group and self.observation(platform, group)) or not await self.target_in_scope(
             platform, group, user
         ):
@@ -130,23 +183,29 @@ class DeliveryMixin:
         draft = self.summary_drafts.get(key)
         if not draft or draft["stream"] != stream:
             draft = self.summary_drafts[key] = {"expires_at": deadline, "stream": stream}
+        stages = draft.setdefault("stages", {})
         as_of = min(self.logical_now(), slot + timedelta(hours=1, microseconds=-1))
         overview, sections, text = "", [], ""
         if isinstance(target, TargetRule):
             source = f"group:{platform}:{group}" if group else ""
             if "feed" not in draft:
                 rows = [
-                    row for row in self.today_items(as_of=as_of) if self.permits(row, (platform, kind, value))
+                    row
+                    for row in self.today_items(as_of=as_of)
+                    if row["source"] != source and self.permits(row, (platform, kind, value))
                 ]
                 if rows:
-                    draft["feed"] = await self.build_digest_sections(rows, target_group_source=source)
+                    feed = await self.build_digest_sections(rows, target_group_source=source, stages=stages)
+                    if not feed[1] and not feed[2].strip():
+                        raise ValueError("资讯总结没有生成可发送内容")
+                    draft["feed"] = feed
             if "feed" in draft:
                 overview, feed_sections, text = draft["feed"]
                 sections = list(feed_sections)
             if self.config.include_group_recap and slot.hour >= 15 and group:
                 if "recap" not in draft:
                     draft["recap"] = await self.group_summary_structured(
-                        stream, source_group=source, as_of=as_of
+                        stream, source_group=source, as_of=as_of, stages=stages
                     )
                 items, recap = draft["recap"]
                 if items:
@@ -156,7 +215,13 @@ class DeliveryMixin:
                     ]
         else:
             if "text" not in draft:
-                draft["text"] = await self.summary(target.source, as_of=as_of)
+                text = await self.summary(target.source, as_of=as_of, stages=stages, skip_empty=True)
+                if text is None:
+                    self.summary_drafts.pop(key, None)
+                    return
+                if not text.strip():
+                    raise ValueError("总结没有生成可发送内容")
+                draft["text"] = text
             text = draft["text"]
             sections = [{"title": "要点整理", "icon": "flame", "items": parse_summary_items(text)}]
         if (not sections and not text) or generation != self.generation or not self.config.enabled:
@@ -173,6 +238,7 @@ class DeliveryMixin:
         title = "早报" if morning else "晚报"
         response = await self.send_card_or_text(
             stream,
+            deadline=deadline,
             title=title,
             badge=slot.strftime("%H:00"),
             date_label=slot.strftime("%Y-%m-%d %H:%M"),
@@ -193,16 +259,32 @@ class DeliveryMixin:
     def prune_outbox(self):
         now = self.logical_now().timestamp()
         outbox = self.store.data.setdefault("outbox", {})
+        if not isinstance(outbox, dict):
+            self.store.data["outbox"] = {}
+            self.store.mark_dirty()
+            return self.store.data["outbox"]
         for key, payload in list(outbox.items()):
-            if not isinstance(payload, dict) or not payload.get("receipt_id") or not payload.get("text"):
+            if (
+                not isinstance(payload, dict)
+                or not all(
+                    isinstance(value, str) and value.strip()
+                    for value in (key, payload.get("receipt_id"), payload.get("text"))
+                )
+                or type(payload.get("attempts", 0)) is not int
+                or not 0 <= payload.get("attempts", 0) < MAX_SETTLEMENT_ATTEMPTS
+                or not valid_timestamp(payload.get("retry_at", 0))
+                or not valid_timestamp(payload.get("expires_at", now + SETTLEMENT_TTL))
+                or payload.get("expires_at", now + SETTLEMENT_TTL) <= now
+                or not isinstance(payload.get("settled", False), bool)
+            ):
                 del outbox[key]
                 self.store.mark_dirty()
                 continue
             if "expires_at" not in payload:
                 payload["expires_at"] = now + SETTLEMENT_TTL
                 self.store.mark_dirty()
-            if payload["expires_at"] <= now or payload.get("attempts", 0) >= MAX_SETTLEMENT_ATTEMPTS:
-                del outbox[key]
+            if len(payload["text"]) > EVENT_TEXT_LIMIT:
+                payload["text"] = payload["text"].strip()[:EVENT_TEXT_LIMIT]
                 self.store.mark_dirty()
         while len(outbox) > SETTLEMENT_CAPACITY:
             del outbox[next(iter(outbox))]
@@ -234,6 +316,8 @@ class DeliveryMixin:
                         source="mai-insights",
                         event_id=f"insight:{key}",
                     )
+                except PeerRejected:
+                    outbox.pop(key, None)
                 except Exception:
                     attempts = payload.get("attempts", 0) + 1
                     payload.update(

@@ -1,5 +1,5 @@
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -156,3 +156,86 @@ async def test_runner_failure_only_defers_affected_source(tmp_path):
     saved = module.StateFile(plugin.store.path, module.initial_state()).data
     assert saved["digest_retries"]["group:qq:observed"]["attempts"] == 1
     assert not saved["items"][0].get("digested") and saved["items"][1]["digested"]
+
+
+async def test_same_tag_sources_have_independent_backoff_including_enrichment(tmp_path):
+    plugin = make(tmp_path)
+    now = plugin.logical_now()
+    plugin.logical_now = lambda: now
+    plugin.call_optional = AsyncMock(return_value=None)
+    output = '{"overview":"总览","insights":[]}'
+    plugin.generate = AsyncMock(side_effect=[TimeoutError(), output, output])
+
+    def add(source, title):
+        return plugin.add_item(
+            title=title,
+            summary="短摘要",
+            url=f"https://news.example/{title}",
+            published_at=now,
+            source=source,
+        )
+
+    failed = add("first", "one")
+    healthy = add("second", "two")
+    assert failed["tags"] == healthy["tags"]
+    plugin.store.data["digest_retries"] = {"tag:removed": {"attempts": 1, "retry_at": now.isoformat()}}
+    await plugin.prepare()
+    assert not failed.get("digested") and healthy["digested"]
+    assert list(plugin.store.data["digest_retries"]) == ["first"]
+    stamp = plugin.store.data["digest_at"]
+    plugin.call_optional.reset_mock()
+    now += timedelta(minutes=1)
+    next_row = add("second", "three")
+    await plugin.prepare()
+    plugin.call_optional.assert_not_awaited()
+    assert plugin.generate.await_count == 2
+    now += timedelta(minutes=1)
+    await plugin.prepare()
+    assert failed["digested"] and not next_row.get("digested")
+    assert plugin.generate.await_count == 3
+    assert plugin.store.data["digest_at"] == stamp
+    assert plugin.store.data["digest_retries"] == {}
+    assert plugin.call_optional.await_args.kwargs["url"] == failed["url"]
+
+
+async def test_digest_reduction_failure_reuses_only_unchanged_batches(tmp_path):
+    plugin = make(tmp_path)
+    for title in ("第一条", "第二条"):
+        plugin.add_item(title=title, summary="材料", url="", published_at=plugin.logical_now(), source="feed")
+    output = '{"overview":"总览","insights":[]}'
+    plugin.generate = AsyncMock(side_effect=[output, output, TimeoutError(), output, output])
+    await plugin.prepare(force=True)
+    assert plugin.generate.await_count == 3
+    assert not any(row.get("digested") for row in plugin.today_items())
+    plugin.today_items()[1]["summary"] = "新材料"
+    await plugin.prepare(force=True)
+    assert plugin.generate.await_count == 5
+    assert "新材料" in plugin.generate.await_args_list[3].args[0]
+    assert all(row["digested"] for row in plugin.today_items())
+    assert not plugin.digest_drafts
+
+
+async def test_expired_material_prunes_retry_and_draft_without_new_collection(tmp_path):
+    plugin = make(tmp_path)
+    now = plugin.logical_now()
+    plugin.logical_now = lambda: now
+    plugin.add_item(title="材料", summary="摘要", url="", published_at=now, source="feed")
+    plugin.generate = AsyncMock(side_effect=TimeoutError())
+    await plugin.prepare()
+    assert plugin.store.data["digest_retries"] and plugin.digest_drafts
+    now += timedelta(hours=25)
+    plugin.prune()
+    assert not plugin.store.data["digest_retries"] and not plugin.digest_drafts
+
+
+async def test_malformed_digest_retry_does_not_block_other_sources(tmp_path):
+    plugin = make(tmp_path)
+    for source in ("bad", "good"):
+        plugin.add_item(
+            title=source, summary="摘要", url="", published_at=plugin.logical_now(), source=source
+        )
+    plugin.store.data["digest_retries"] = {"bad": {"attempts": 1, "retry_at": "invalid"}}
+    plugin.generate = AsyncMock(return_value='{"overview":"摘要","insights":[]}')
+    await plugin.prepare()
+    assert all(row["digested"] for row in plugin.today_items())
+    assert not plugin.store.data["digest_retries"]

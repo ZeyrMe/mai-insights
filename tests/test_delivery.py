@@ -27,7 +27,9 @@ def plugin(tmp_path):
             send=SimpleNamespace(text=AsyncMock(return_value=True)),
         )
     )
-    instance.resolve_stream = AsyncMock(side_effect=lambda platform, group_id, user_id: group_id or user_id)
+    instance.resolve_stream = AsyncMock(
+        side_effect=lambda platform, group_id="", user_id="": group_id or user_id
+    )
     instance.send_card_or_text = AsyncMock(return_value=True)
     instance.build_digest_sections = AsyncMock(return_value=("概览", [], "新闻"))
     instance.config.targets = [TargetRule(chat="first", mode="both", subscribe=["*"])]
@@ -49,7 +51,7 @@ async def test_summary_isolates_failed_target_and_keeps_legacy_targets_running(p
     plugin.summary = AsyncMock(return_value="兼容总结")
     plugin.group_summary_structured = AsyncMock(return_value=([{"title": "群聊"}], "本群回顾"))
 
-    async def build(rows, *, target_group_source):
+    async def build(rows, *, target_group_source, stages):
         if target_group_source == "group:qq:first":
             raise ValueError("坏数据")
         return "概览", [], "新闻"
@@ -100,6 +102,151 @@ async def test_summary_attempt_limit_and_deadline_prune_retries(plugin):
     assert plugin.send_card_or_text.await_count == MAX_DELIVERY_ATTEMPTS
 
 
+@pytest.mark.parametrize("response", ["", '{"overview":"空","sections":[]}', '{"sections":[{"items":[]}]}'])
+async def test_empty_model_summary_is_a_bounded_failure_but_no_material_is_not(plugin, response):
+    del plugin.build_digest_sections
+    plugin.ctx.llm = SimpleNamespace(generate=AsyncMock(return_value={"success": True, "response": response}))
+    item = plugin.store.data["items"].pop()
+    await plugin.scheduled_summaries()
+    plugin.ctx.llm.generate.assert_not_awaited()
+    assert not plugin.store.data.get("summary_failures")
+    plugin.store.data["items"].append(item)
+    for _ in range(MAX_DELIVERY_ATTEMPTS + 1):
+        await plugin.scheduled_summaries()
+        await plugin.scheduled_summaries()
+        plugin.now += timedelta(minutes=10)
+    assert plugin.ctx.llm.generate.await_count == MAX_DELIVERY_ATTEMPTS
+    assert plugin.store.data["summary_failures"] == MAX_DELIVERY_ATTEMPTS
+    assert not plugin.summary_drafts
+    plugin.send_card_or_text.assert_not_awaited()
+
+
+async def test_failed_final_synthesis_reuses_all_feed_batches(plugin):
+    del plugin.build_digest_sections
+    original = plugin.store.data["items"][0]
+    plugin.store.data["items"] = [dict(original, id=str(index), title=f"材料{index}") for index in range(121)]
+    final = '{"sections":[{"title":"快讯","items":[{"body":"新消息"}]}]}'
+    plugin.generate = AsyncMock(side_effect=["首批提炼稿", "二", "三", "四", TimeoutError(), final])
+    await plugin.scheduled_summaries()
+    assert plugin.generate.await_count == 5
+    assert plugin.store.data["summary_failures"] == 1
+    assert "首批提炼稿" not in plugin.store.path.read_text()
+    plugin.now += timedelta(minutes=1)
+    await plugin.scheduled_summaries()
+    assert plugin.generate.await_count == 6
+    assert plugin.generate.await_args_list[-1] == plugin.generate.await_args_list[-2]
+    plugin.send_card_or_text.assert_awaited_once()
+    assert not plugin.summary_drafts
+
+
+async def test_failed_group_merge_reuses_completed_windows(plugin):
+    plugin.store.data["items"] = []
+    plugin.config.include_group_recap = True
+    plugin.config.summary_direct_max_chars = 2000
+    messages = [
+        {"processed_plain_text": "讨论" * 800, "message_info": {"user_info": {"user_id": str(index)}}}
+        for index in range(14)
+    ]
+    plugin.ctx.message = SimpleNamespace(get_by_time_in_chat=AsyncMock(return_value=messages))
+    topics = '{"topics":[{"title":"群内话题","body":"讨论结果"}]}'
+    plugin.generate = AsyncMock(side_effect=[topics, topics, TimeoutError(), topics])
+    await plugin.scheduled_summaries()
+    assert plugin.generate.await_count == 3
+    plugin.now += timedelta(minutes=1)
+    await plugin.scheduled_summaries()
+    assert plugin.generate.await_count == 4
+    assert "合并去重" in plugin.generate.await_args.args[0]
+    plugin.send_card_or_text.assert_awaited_once()
+
+
+async def test_equivalent_destinations_and_overlapping_legacy_targets_send_only_once(plugin):
+    plugin.config.summary_targets = [
+        SummaryTarget(group_id="first"),
+        SummaryTarget(group_id="first", source="feeds"),
+    ]
+    plugin.summary = AsyncMock(return_value="兼容目标")
+    await plugin.scheduled_summaries()
+    plugin.config.targets[0].chat = "qq:group:first"
+    plugin.invalidate_delivery()
+    await plugin.scheduled_summaries()
+    plugin.summary.assert_not_awaited()
+    plugin.send_card_or_text.assert_awaited_once()
+    assert list(plugin.store.data["summaries"]) == ["2026-11-27:18:target:qq:group:first"]
+
+
+@pytest.mark.parametrize("source", ["feeds", "group:qq:observe"])
+async def test_empty_legacy_summary_waits_for_material_and_preserves_manual_message(plugin, source):
+    plugin.config.targets = []
+    plugin.config.summary_targets = [SummaryTarget(user_id="admin", source=source)]
+    plugin.store.data["items"] = []
+    plugin.store.data["summary_retries"] = {"old": {"attempts": "unknown"}}
+    plugin.ctx.message = SimpleNamespace(get_by_time_in_chat=AsyncMock(return_value=[]))
+    await plugin.scheduled_summaries()
+    plugin.send_card_or_text.assert_not_awaited()
+    assert not plugin.store.data.get("summary_failures")
+    assert not plugin.store.data["summary_retries"]
+    assert not plugin.summary_drafts
+    assert "没有符合条件" in await plugin.summary(source)
+
+
+@pytest.mark.parametrize(
+    "previous", ["target:first", "target:group:first", SummaryTarget(group_id="first").model_dump_json()]
+)
+async def test_normalized_target_honors_old_receipts_and_attempt_limits(plugin, previous):
+    old = f"2026-11-27:18:{previous}"
+    canonical = "2026-11-27:18:target:qq:group:first"
+    plugin.config.targets[0].chat = "qq:group:first"
+    plugin.store.data["summary_retries"] = {
+        old: {"attempts": 5, "retry_at": 0, "expires_at": plugin.now.timestamp() + 60}
+    }
+    await plugin.scheduled_summaries()
+    assert plugin.store.data["summary_retries"][canonical]["attempts"] == 5
+    plugin.store.data["summaries"][old] = "old-receipt"
+    await plugin.scheduled_summaries()
+    assert not plugin.store.data["summary_retries"]
+    assert module.StateFile(plugin.store.path, module.initial_state()).data["summaries"] == {
+        canonical: "old-receipt"
+    }
+    plugin.resolve_stream.assert_not_awaited()
+
+
+@pytest.mark.parametrize("stage", ["render", "render_error", "grant", "deadline"])
+async def test_summary_does_not_send_stale_images_or_fallback_text(plugin, stage):
+    del plugin.send_card_or_text
+    plugin.build_digest_sections.return_value = (
+        "概览",
+        [{"items": [{"title": "标题", "body": "正文"}]}],
+        "新闻",
+    )
+    plugin.ctx.send.image = AsyncMock(return_value=True)
+
+    async def render(*args, **kwargs):
+        if stage == "deadline":
+            plugin.now += timedelta(hours=2)
+        elif stage != "grant":
+            plugin.config.enabled = False
+            plugin.invalidate_delivery()
+            if stage == "render_error":
+                raise RuntimeError("渲染失败")
+        return {"image_base64": "aW1hZ2U="}
+
+    async def authorize(name, **kwargs):
+        if name.endswith(".authorize_service_send"):
+            plugin.invalidate_delivery()
+        return module.result({"grant_id": "temporary"})
+
+    plugin.ctx.render = SimpleNamespace(html2png=AsyncMock(side_effect=render))
+    plugin.ctx.api.get.return_value = stage == "grant"
+    plugin.ctx.api.call = AsyncMock(side_effect=authorize)
+    await plugin.scheduled_summaries()
+    plugin.ctx.render.html2png.assert_awaited_once()
+    plugin.ctx.send.image.assert_not_awaited()
+    plugin.ctx.send.text.assert_not_awaited()
+    assert not plugin.store.data["summaries"]
+    if stage == "grant":
+        assert plugin.ctx.api.call.await_args.args[0].endswith(".revoke_service_send")
+
+
 async def test_late_summary_uses_original_slot_and_excludes_next_day_rows(plugin):
     plugin.config.summary_hours = [23]
     plugin.config.include_group_recap = True
@@ -116,7 +263,7 @@ async def test_late_summary_uses_original_slot_and_excludes_next_day_rows(plugin
     assert [row["title"] for row in plugin.build_digest_sections.await_args.args[0]] == ["新闻"]
     assert plugin.group_summary_structured.await_args.kwargs["as_of"].day == 27
     assert plugin.send_card_or_text.await_args.kwargs["date_label"] == "2026-11-27 23:00"
-    assert list(plugin.store.data["summaries"]) == ["2026-11-27:23:target:first"]
+    assert list(plugin.store.data["summaries"]) == ["2026-11-27:23:target:qq:group:first"]
 
 
 async def test_reconfigured_summary_does_not_send_obsolete_drafts(plugin):
@@ -196,6 +343,38 @@ async def test_settlements_expire_and_recover_from_partial_failure(plugin):
     assert plugin.call.await_args.args[0] == "zeyr.mai-day.append_dynamic_event"
     assert not outbox
     assert not module.StateFile(plugin.store.path, module.initial_state()).data["outbox"]
+
+
+async def test_bad_outbox_rows_and_permanent_refusals_do_not_delay_valid_settlements(plugin):
+    payload = {"receipt_id": "receipt", "text": "内容"}
+    plugin.store.data["outbox"].update(
+        bad_deadline=dict(payload, expires_at="2026-11-27"),
+        bad_attempts=dict(payload, attempts="2"),
+        bad_retry=dict(payload, retry_at=float("nan")),
+        bad_text=dict(payload, text=["列表"]),
+        refused=dict(payload),
+        long=dict(payload, text="长" * 4001),
+        refused_event=dict(payload, settled=True),
+        transient=dict(payload),
+    )
+    plugin.ctx.api.call = AsyncMock(
+        side_effect=[
+            {"success": True, "result": module.result(error="租约不存在")},
+            module.result({}),
+            module.result({}),
+            module.result(error="无效事件"),
+            {"success": False, "result": None},
+        ]
+    )
+    await plugin.flush_outbox()
+    await plugin.flush_outbox()
+    calls = plugin.ctx.api.call.await_args_list
+    assert len(calls) == 5
+    assert calls[2].args[0] == "zeyr.mai-day.append_dynamic_event"
+    assert calls[2].kwargs["text"] == "长" * 4000
+    saved = module.StateFile(plugin.store.path, module.initial_state()).data["outbox"]
+    assert list(saved) == ["transient"]
+    assert saved["transient"]["attempts"] == 1
 
 
 async def test_background_tick_does_not_duplicate_long_job(plugin):
