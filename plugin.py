@@ -693,11 +693,19 @@ class Plugin(DeliveryMixin, EcosystemMixin, MaiBotPlugin):
         if not source or not urls:
             return
         validators = self.store.data.setdefault("feed_validators", {})
+        clock = asyncio.get_running_loop()
+        deadline = clock.time() + self.config.network.total_timeout_seconds
         try:
-            async with asyncio.timeout(self.config.network.total_timeout_seconds):
-                for url in urls:
+            async with asyncio.timeout_at(deadline):
+                for index, url in enumerate(urls):
                     if generation != self.generation or not self.config.enabled:
                         return
+                    budget = self.config.network_timeout_seconds
+                    if len(urls) > 1:
+                        remaining = deadline - clock.time()
+                        if remaining <= 0:
+                            raise TimeoutError
+                        budget = min(budget, remaining / (len(urls) - index))
                     key = self.validator_key(feed, source, url)
                     headers = {"User-Agent": self.config.network.user_agent}
                     headers.update(validators.get(key, {}))
@@ -710,7 +718,7 @@ class Plugin(DeliveryMixin, EcosystemMixin, MaiBotPlugin):
                         status, body, response_headers = await read_endpoint(
                             client,
                             url,
-                            budget=self.config.network_timeout_seconds,
+                            budget=budget,
                             max_bytes=self.config.max_response_bytes,
                             headers=headers,
                             allow_not_modified=bool(validators.get(key)),

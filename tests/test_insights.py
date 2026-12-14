@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timedelta
 
 import pytest
@@ -108,6 +109,77 @@ async def test_collects_sliding_window_with_mirror_failover_and_etag(plugin, mon
         ("feed.test", None, "Bearer synthetic"),
         ("mirror.test", "v1", None),
     ]
+
+
+async def test_slow_rsshub_gateways_leave_time_for_the_last_candidate(plugin, monkeypatch):
+    from test_mai_insights.config_models import Feed
+
+    bases = [f"https://hub{index}.test" for index in range(6)]
+    plugin.config.rsshub_base_urls = [bases[0], *bases]
+    plugin.config.network.total_timeout_seconds = 20
+    plugin.config.network_timeout_seconds = 10
+    feed = Feed(id="news", rsshub_route="/news")
+    calls = []
+
+    async def fetch(client, url, *, budget, **kwargs):
+        calls.append((url, budget))
+        if len(calls) < 6:
+            raise TimeoutError
+        return 200, b'<rss version="2.0"><channel><title>News</title></channel></rss>', {"ETag": "ok"}
+
+    monkeypatch.setattr(module, "read_endpoint", fetch)
+    await plugin.collect_feed(None, feed, plugin.generation)
+    assert [url for url, _ in calls] == [base + "/news" for base in bases]
+    for index, (_, budget) in enumerate(calls):
+        assert 0 < budget <= min(10, 20 / (6 - index))
+    assert calls[-1][1] == 10
+    assert plugin.health["news"] == "ok"
+    assert list(plugin.store.data["feed_validators"].values()) == [{"If-None-Match": "ok"}]
+
+
+async def test_feed_recalculates_budget_after_slow_and_fast_failures(plugin, monkeypatch):
+    from types import SimpleNamespace
+
+    from test_mai_insights.config_models import Feed
+
+    plugin.config.network.total_timeout_seconds = 12
+    plugin.config.network_timeout_seconds = 10
+    feed = Feed(id="news", url="https://one.test/rss", mirrors=["https://two.test", "https://three.test"])
+    clock = SimpleNamespace(now=asyncio.get_running_loop().time())
+    clock.time = lambda: clock.now
+    monkeypatch.setattr(
+        module, "asyncio", SimpleNamespace(get_running_loop=lambda: clock, timeout_at=asyncio.timeout_at)
+    )
+    budgets = []
+
+    async def fetch(client, url, *, budget, **kwargs):
+        budgets.append(budget)
+        clock.now += 4 if len(budgets) == 1 else 1
+        raise TimeoutError
+
+    monkeypatch.setattr(module, "read_endpoint", fetch)
+    await plugin.collect_feed(None, feed, plugin.generation)
+    assert budgets == pytest.approx([4, 4, 7])
+
+
+@pytest.mark.parametrize("mirrors", [[], ["https://mirror.test/rss"]])
+async def test_feed_request_cap_and_cancellation_do_not_trigger_more_requests(plugin, monkeypatch, mirrors):
+    from test_mai_insights.config_models import Feed
+
+    plugin.config.network.total_timeout_seconds = 20
+    plugin.config.network_timeout_seconds = 7
+    feed = Feed(id="news", url="https://feed.test/rss", mirrors=mirrors)
+    budgets = []
+
+    async def cancel(client, url, *, budget, **kwargs):
+        budgets.append(budget)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(module, "read_endpoint", cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await plugin.collect_feed(None, feed, plugin.generation)
+    assert budgets == [7]
+    assert "news" not in plugin.health
 
 
 def test_source_permissions_preserve_explicit_routes_and_advanced_feed_tags(plugin):
