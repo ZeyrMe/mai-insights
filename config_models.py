@@ -613,6 +613,16 @@ class Config(PluginConfigBase):
             "hint": "只向 targets 里 mode 选了 digest 或 both 的目标发送；留空则只响应手动 /总结 命令。",
         },
     )
+    summary_max_delay_minutes: int = Field(
+        default=120,
+        ge=1,
+        le=720,
+        description="错过整点后允许补发总结的分钟数。",
+        json_schema_extra={
+            "label": "总结补发时限",
+            "hint": "从计划整点起算，默认 120 分钟。设为 60 表示仅在原定小时内发送。",
+        },
+    )
     render_cards: bool = Field(
         default=True,
         description="早晚报与 /总结 优先渲染为手机长图卡片发送（渲染不可用时自动退回纯文本）。",

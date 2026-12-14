@@ -267,8 +267,10 @@ async def read_endpoint(
                         if not response.headers.get("location") or hops >= 4 or method != "GET":
                             raise NetworkFailure("redirect_denied")
                         target = origin(destination)
+                        if origin(current)[0] == "https" and target[0] == "http":
+                            raise NetworkFailure("redirect_denied")
                         if target != allowed:
-                            if not can_redirect or (origin(current)[0] == "https" and target[0] == "http"):
+                            if not can_redirect:
                                 raise NetworkFailure("redirect_denied")
                             public_config = public_redirects
                         hops += 1

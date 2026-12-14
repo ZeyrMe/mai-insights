@@ -134,3 +134,25 @@ async def test_digest_does_not_mix_observation_groups_with_other_sources(tmp_pat
     assert "仅观察群可见" in prompts[0] and "公开摘要" not in prompts[0]
     assert "公开摘要" in prompts[1] and "仅观察群可见" not in prompts[1]
     assert all(row["digested"] for row in p.today_items())
+
+
+async def test_runner_failure_only_defers_affected_source(tmp_path):
+    class RPCError(Exception):
+        pass
+
+    plugin = make(tmp_path)
+    for source in ("group:qq:observed", "feed"):
+        plugin.add_item(
+            title=source, summary="材料", url="", published_at=plugin.logical_now(), source=source
+        )
+    plugin.ctx.llm = SimpleNamespace(
+        generate=AsyncMock(
+            side_effect=[RPCError(), {"success": True, "response": '{"overview":"新闻","insights":[]}'}]
+        )
+    )
+    await plugin.prepare()
+    await plugin.prepare()
+    assert plugin.ctx.llm.generate.await_count == 2
+    saved = module.StateFile(plugin.store.path, module.initial_state()).data
+    assert saved["digest_retries"]["group:qq:observed"]["attempts"] == 1
+    assert not saved["items"][0].get("digested") and saved["items"][1]["digested"]
